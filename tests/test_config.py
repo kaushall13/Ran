@@ -1,0 +1,39 @@
+"""Check service limits, engine commands, and request input copies.
+
+Use repository settings without loading a device library.
+
+Flow: Repository configuration and controlled inputs supplied → Check server limits and
+commands → Check request data copies
+"""
+import pytest
+
+from inference.config import load_service_config, validate_service_config
+from inference.request import InferenceRequest
+from runtimes.vllm.serve import build_server_command
+
+
+def test_service_settings_and_engine_command():
+    """Build a local server command and reject multiple service workers.
+
+    Flow: Configuration loaded → Server command built → Interpreter and capacity checked →
+    Multiple workers selected → Configuration rejection checked
+    """
+    cfg = load_service_config("configs/service.yaml")
+    command = build_server_command(dict(cfg.model), "/engine/python")
+    assert command[:3] == ["/engine/python", "-m", "runtimes.vllm.server"]
+    assert command[command.index("--max-num-seqs") + 1] == "2"
+    cfg.workers = 2
+    with pytest.raises(ValueError):
+        validate_service_config(cfg)
+
+
+def test_request_copies_caller_dictionaries():
+    """Keep nested caller changes outside the request input data.
+
+    Flow: Nested caller data supplied → Request created → Caller data changed → Request copy
+    checked
+    """
+    source = {"nested": {"value": 1}}
+    request = InferenceRequest(prompt="x", sampling=source)
+    source["nested"]["value"] = 2
+    assert request.sampling["nested"]["value"] == 1

@@ -1,0 +1,13 @@
+# Model and engine settings for the main local server.
+# Keep request limits in the service configuration.
+logical_name: "qwen3.5-0.8b"
+runtime: "vllm"
+model_path: "models/qwen/qwen3.5-0.8b"
+served_model_name: "qwen3.5-0.8b-vllm"
+dtype: "bfloat16"
+gpu_memory_utilization: 0.85
+max_model_len: 4096
+tensor_parallel_size: 1
+port: 8001
+max_num_seqs: 2
+enforce_eager: true

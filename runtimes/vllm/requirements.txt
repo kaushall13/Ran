@@ -1,0 +1,7 @@
+# Tested engine versions. Use the separate .venv environment.
+# CUDA is the NVIDIA GPU programming platform.
+# Install CUDA dependencies selected by the engine package.
+vllm==0.30.0
+torch==2.13.0
+transformers==5.18.0
+PyYAML==6.0.3

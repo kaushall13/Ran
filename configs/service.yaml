@@ -1,0 +1,24 @@
+# Initial limits for one model and one service process.
+# Read this file through inference.config before startup.
+service:
+  host: "127.0.0.1"
+  port: 8000
+  workers: 1
+backend:
+  runtime: "vllm"
+  config: "runtimes/vllm/configs/qwen3.5-0.8b.yaml"
+  base_url: "http://127.0.0.1:8001/v1"
+admission:
+  max_in_flight: 2
+  max_queued: 8
+  max_queue_wait_s: 2.0
+  retry_after_s: 1.0
+timeouts:
+  total_budget_s: 30.0
+  max_total_s: 60.0
+  allow_override: true
+  cleanup_timeout_s: 5.0
+request:
+  max_output_tokens: 512
+telemetry:
+  path: "results/service/requests.jsonl"

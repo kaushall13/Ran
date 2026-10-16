@@ -1,0 +1,14 @@
+# Model and engine settings for the local compatibility server.
+# Use the Triton attention backend with the installed compiler environment.
+logical_name: "qwen3.5-0.8b"
+runtime: "sglang"
+model_path: "models/qwen/qwen3.5-0.8b"
+served_model_name: "qwen3.5-0.8b-sglang"
+dtype: "bfloat16"
+gpu_memory_utilization: 0.85
+max_model_len: 4096
+tensor_parallel_size: 1
+port: 8002
+max_num_seqs: 2
+enforce_eager: true
+attention_backend: "triton"

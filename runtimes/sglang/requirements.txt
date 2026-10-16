@@ -1,0 +1,8 @@
+# Tested engine versions. Use the separate .venv-sglang environment.
+# CUDA is the NVIDIA GPU programming platform.
+# Install CUDA dependencies selected by the engine package.
+# The host requires libnuma1. Installation can require prerelease dependencies.
+sglang[srt]==0.5.21
+torch==2.13.0
+transformers==5.12.1
+PyYAML==6.0.3

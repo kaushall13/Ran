@@ -1,0 +1,9 @@
+logical_name: "qwen3.5-2b"
+runtime: "vllm"
+model_path: "models/qwen/qwen3.5-2b"
+served_model_name: "qwen3.5-2b-vllm"
+dtype: "bfloat16"
+gpu_memory_utilization: 0.85
+max_model_len: 4096
+tensor_parallel_size: 1
+port: 8001
