@@ -1,0 +1,7 @@
+# Service and test dependencies. Install engine dependencies in their separate environments.
+PyYAML==6.0.3
+fastapi==0.136.3
+httpx==0.28.1
+pydantic==2.13.5
+uvicorn==0.54.0
+pytest==9.0.3

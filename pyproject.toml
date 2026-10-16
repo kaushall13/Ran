@@ -1,0 +1,26 @@
+# Declare service packages and command dependencies.
+# Keep engine dependencies in separate runtime environments.
+[project]
+name = "adaptive-inference"
+version = "0.1.0"
+description = "Single GPU inference: request control, measurement, profiling, and kernel experiments"
+requires-python = ">=3.11"
+dependencies = ["PyYAML==6.0.3", "fastapi==0.136.3", "httpx==0.28.1", "pydantic==2.13.5", "uvicorn==0.54.0"]
+
+[project.optional-dependencies]
+test = ["pytest==9.0.3"]
+
+[project.scripts]
+ran-service = "inference.api:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["inference*", "runtimes*", "benchmark*", "telemetry*", "experiments*", "kernels*", "evaluation*"]
+exclude = ["tests*", "archive*", "models*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
