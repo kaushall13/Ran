@@ -1,0 +1,174 @@
+"""Store one checked record for service and benchmark requests.
+
+JSON means JavaScript Object Notation. JSONL stores one JSON record per line.
+HTTP means Hypertext Transfer Protocol.
+Schema version 3 adds body size and upload time. Accept version 2 records.
+Keep unknown measurements as null values. Serialize file writes with a thread lock.
+Reject nonfinite measurements before writing a record.
+
+Flow: Caller supplies request and intake fields → Check schema and measurements → Append shared record → Reader summarizes outcomes
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+import threading
+from typing import Any
+
+_RECORD_LOCK = threading.Lock()
+
+
+@dataclass
+class RequestRecord:
+    """Store identities, timing boundaries, token counts, and the final request outcome.
+
+    Unknown fields remain null. Stream chunk gaps do not represent exact token gaps.
+
+    Flow: Caller supplies fields → Check schema and measurements → Copy chunk gaps → Store
+    request record → Writer or summary reads fields
+    """
+
+    schema_version: int = 3
+    record_kind: str = "benchmark"
+    run_id: str | None = None
+    case_id: str | None = None
+    request_id: str | None = None
+    client_request_id: str | None = None
+    endpoint: str | None = None
+    runtime: str | None = None
+    model: str | None = None
+    served_model_name: str | None = None
+    outcome: str | None = None
+    status_code: int | None = None
+    body_bytes: int | None = None
+    timeout_stage: str | None = None
+    scheduled_monotonic_s: float | None = None
+    sent_monotonic_s: float | None = None
+    arrival_monotonic_s: float | None = None
+    admitted_monotonic_s: float | None = None
+    dispatched_monotonic_s: float | None = None
+    first_output_monotonic_s: float | None = None
+    finished_monotonic_s: float | None = None
+    deadline_monotonic_s: float | None = None
+    total_ms: float | None = None
+    upload_ms: float | None = None
+    first_output_ms: float | None = None
+    queue_wait_ms: float | None = None
+    upstream_ms: float | None = None
+    chunk_gaps_ms: list[float] = field(default_factory=list)
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    token_count_method: str | None = None
+    engine_ttft_ms: float | None = None
+    engine_tpot_ms: float | None = None
+    abort_confirmed: bool | None = None
+    requested_outcome: str | None = None
+    error: str | None = None
+    warmup: bool = False
+    late_send_ms: float | None = None
+    ttft_ms: float | None = None
+    tpot_ms: float | None = None
+    tokens: int | None = None
+    vram_mb: float | None = None
+    gpu_util: float | None = None
+    throughput_tps: float | None = None
+
+    def __post_init__(self) -> None:
+        """Reject invalid schema labels, counts, flags, and numeric measurements.
+
+        Flow: Stored fields read → Check schema labels and flags → Check token counts → Check
+        finite timing values → Copy and check chunk gaps
+        If a field fails: Raise ValueError
+        """
+        if type(self.schema_version) is not int or self.schema_version not in (2, 3):
+            raise ValueError("schema_version must be 2 or 3")
+        if self.record_kind not in ("benchmark", "service"):
+            raise ValueError("record_kind must be benchmark or service")
+        if type(self.warmup) is not bool:
+            raise ValueError("warmup must be a boolean")
+        if self.abort_confirmed is not None and type(self.abort_confirmed) is not bool:
+            raise ValueError("abort_confirmed must be a boolean or null")
+        if self.status_code is not None and (type(self.status_code) is not int
+                                            or not 100 <= self.status_code <= 599):
+            raise ValueError("status_code must be an HTTP status or null")
+        if self.body_bytes is not None and (type(self.body_bytes) is not int or self.body_bytes < 0):
+            raise ValueError("body_bytes must be a nonnegative integer or null")
+        if self.timeout_stage is not None and (not isinstance(self.timeout_stage, str) or not self.timeout_stage):
+            raise ValueError("timeout_stage must contain text or null")
+        for name in ("prompt_tokens", "completion_tokens", "tokens"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be a nonnegative integer or null")
+        for name in (
+            "scheduled_monotonic_s", "sent_monotonic_s", "arrival_monotonic_s",
+            "admitted_monotonic_s", "dispatched_monotonic_s", "first_output_monotonic_s",
+            "finished_monotonic_s", "deadline_monotonic_s", "total_ms", "upload_ms", "first_output_ms",
+            "queue_wait_ms", "upstream_ms", "engine_ttft_ms", "engine_tpot_ms",
+            "late_send_ms", "ttft_ms", "tpot_ms", "vram_mb", "gpu_util", "throughput_tps",
+        ):
+            _check_measurement(getattr(self, name), name)
+        self.chunk_gaps_ms = list(self.chunk_gaps_ms)
+        for value in self.chunk_gaps_ms:
+            _check_measurement(value, "chunk_gaps_ms", allow_none=False)
+
+
+def _check_measurement(value: Any, name: str, *, allow_none: bool = True) -> None:
+    """Check a numeric measurement without replacing a missing value.
+
+    Flow: Value and field name supplied → Accept permitted null → Check numeric type, finite
+    value, and nonnegative range → Return or raise ValueError
+    """
+    if value is None and allow_none:
+        return
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and nonnegative")
+
+
+TelemetryRecord = RequestRecord
+
+
+def record(rec: RequestRecord, path: str | Path) -> None:
+    """Check and append one shared request record under the write lock.
+
+    Flow: Record and path supplied → Recheck measurements → Encode record → Create directory
+    → Acquire write lock → Append one line
+    """
+    rec.__post_init__()
+    encoded = json.dumps(asdict(rec), allow_nan=False)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with _RECORD_LOCK, target.open("a", encoding="utf-8") as stream:
+        stream.write(encoded + "\n")
+
+
+def record_outcome(path: str | Path, outcome: dict) -> None:
+    """Normalize a service outcome through the shared schema before writing it.
+
+    Unknown field names raise TypeError. Missing measurement fields remain null.
+
+    Flow: Outcome mapping supplied → Copy fields → Assign service kind when absent → Create
+    checked record → Append shared record
+    """
+    data = dict(outcome)
+    data.setdefault("record_kind", "service")
+    record(RequestRecord(**data), path)
+
+
+def summary(path: str | Path) -> dict:
+    """Read shared or legacy record fields and summarize their known outcomes.
+
+    Missing files and empty files return an empty mapping.
+
+    Flow: Path supplied → Read nonempty record lines → Create checked records → Summarize
+    successful latency and all outcomes → Return summary
+    """
+    from benchmark.metrics import summarize
+
+    target = Path(path)
+    if not target.exists():
+        return {}
+    with target.open(encoding="utf-8") as stream:
+        records = [RequestRecord(**json.loads(line)) for line in stream if line.strip()]
+    return summarize(records) if records else {}

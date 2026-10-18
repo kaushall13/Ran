@@ -1,0 +1,25 @@
+# Conservative Phase 2 baseline for the main local service.
+# Record warmup separately from measured load.
+service_config: configs/service.yaml
+endpoint: gateway
+mode: closed_loop
+concurrency: 1
+rate_rps: 1.0
+max_outstanding: 8
+arrival: constant
+duration_s: 10.0
+max_requests: 20
+request_timeout_s: 30.0
+warmup_requests: 2
+sample_interval_s: 0.5
+seed: 42
+output_dir: results/phase2
+workload:
+  name: simple
+  count: 20
+  max_tokens: 32
+thresholds:
+  max_error_fraction: 0.5
+  min_error_samples: 10
+  max_gpu_memory_fraction: 0.95
+  max_gpu_temperature_c: 85.0
