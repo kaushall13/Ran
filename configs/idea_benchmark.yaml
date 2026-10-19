@@ -1,0 +1,107 @@
+# Keep these ten cases and arrival profiles unchanged between implementation ideas.
+# Repetition changes text length. Read actual token counts from the engine.
+# Output limits do not require the model to generate that many tokens.
+version: 1
+repeats: 3
+controls:
+  warmup_requests: 2
+  request_timeout_s: 30.0
+  sample_interval_s: 0.5
+  seed: 42
+  thresholds:
+    max_error_fraction: 1.0
+    min_error_samples: 10
+    max_gpu_memory_fraction: 0.95
+    max_gpu_temperature_c: 85.0
+profiles:
+  - name: sequential
+    mode: closed_loop
+    concurrency: 1
+    duration_s: 600.0
+    max_requests: 10
+  - name: concurrent
+    mode: closed_loop
+    concurrency: 2
+    duration_s: 600.0
+    max_requests: 10
+  - name: overload
+    mode: open_loop
+    rate_rps: 6.0
+    arrival: constant
+    duration_s: 5.0
+    max_requests: 30
+    max_outstanding: 16
+cases:
+  - case_id: arithmetic
+    prompt: 'Calculate 17 + 25. Return only the integer answer.'
+    max_tokens: 8
+    priority: 0
+  - case_id: fact-extraction
+    prompt: 'Record: shipment R17, destination Pune, boxes 12, carrier Falcon. Return only the destination and box count.'
+    max_tokens: 32
+    priority: 1
+  - case_id: structured-extraction
+    prompt: 'Return one JSON object with keys city, units, approved. Source: City Oslo. Units 7. Approved yes. No explanation.'
+    max_tokens: 64
+    priority: 2
+  - case_id: unicode
+    prompt: 'Names: café, Zürich, 東京, पुणे. Copy these four names in the same order. Separate names with commas. No explanation.'
+    max_tokens: 48
+    priority: 1
+  - case_id: long-prefill-short-answer
+    prefix: &context |
+      Reference log. Station Alder receives blue crates at dawn. Station Birch receives green crates at noon.
+      Station Cedar receives red crates at dusk. Each crate contains eight sealed samples.
+      Technician Mira checks seals before storage. Technician Ravi records arrival times after inspection.
+      The north shelf stores approved samples. The south shelf stores samples that need another inspection.
+      The laboratory maintains separate records for seal condition, arrival time, shelf location, and final approval.
+    prefix_repeat: 34
+    prompt: 'Final record: station Willow received 19 gold crates. What is the final crate count? Return only the integer.'
+    max_tokens: 32
+    priority: 0
+  - case_id: long-prefill-long-decode
+    prefix: *context
+    prefix_repeat: 34
+    prompt: 'Write a detailed operational summary of this laboratory. Include arrival, inspection, storage, record fields, and final approval. Use ten numbered sentences.'
+    max_tokens: 256
+    priority: 2
+  - case_id: short-prefill-long-decode
+    prompt: |
+      Copy the following source text four times, exactly. Do not explain or stop after the first copy.
+      The river passes the old bridge. The morning train crosses the valley. A small boat waits beside the stone steps.
+      Workers inspect each wheel before departure. The station clock marks another minute. Passengers carry their bags onto the platform.
+    max_tokens: 256
+    priority: 2
+  - case_id: shared-prefix-a
+    prefix: &shared |
+      Record group A.
+      The coastal observatory checks wind, rain, air pressure, humidity, and sea temperature every hour.
+      Mira owns the wind sensor. Ravi owns the rain sensor. Lena owns the pressure sensor.
+      Each operator records the sensor name, sample time, unit, observed value, and inspection result.
+      Operators keep original samples before correcting any record. They flag missing samples for a later inspection.
+      Daily reports show the observations and the reason for each correction. The night operator checks the battery before departure.
+    prefix_repeat: 12
+    prefix_group: coastal-shared
+    prompt: 'Who owns the wind sensor? Give the name and one short sentence about the recorded fields.'
+    max_tokens: 64
+    priority: 1
+  - case_id: shared-prefix-b
+    prefix: *shared
+    prefix_repeat: 12
+    prefix_group: coastal-shared
+    prompt: 'Who owns the rain sensor? Give the name and one short sentence about the recorded fields.'
+    max_tokens: 64
+    priority: 1
+  - case_id: unique-prefix-control
+    prefix: |
+      Record group Z.
+      The coastal observatory checks wind, rain, air pressure, humidity, and sea temperature every hour.
+      Mira owns the wind sensor. Ravi owns the rain sensor. Lena owns the pressure sensor.
+      Each operator records the sensor name, sample time, unit, observed value, and inspection result.
+      Operators keep original samples before correcting any record. They flag missing samples for a later inspection.
+      Daily reports show the observations and the reason for each correction. The night operator checks the battery before departure.
+    prefix_repeat: 12
+    prefix_group: coastal-control
+    prompt: 'Who owns the wind sensor? Give the name and one short sentence about the recorded fields.'
+    max_tokens: 64
+    priority: 1

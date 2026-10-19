@@ -3,8 +3,8 @@
 YAML means YAML Ain't Markup Language.
 Prompt repetition changes text length. It does not measure model tokens.
 
-Flow: Read workload mapping → Check fields → Select seeded prompts → Expand explicit
-repetitions → Return request cases
+Flow: Read workload mapping → Check fields → Select explicit cases or seeded prompts →
+Expand bounded text repetitions → Return request cases in the selected order
 """
 
 from pathlib import Path
@@ -76,17 +76,20 @@ def load_workload(path: str | Path) -> dict:
     if not isinstance(path, (str, Path)) or not str(path):
         raise ValueError("path must identify a workload file")
     with Path(path).open(encoding="utf-8") as stream:
-        return _checked(yaml.safe_load(stream))
+        value = yaml.safe_load(stream)
+    return {"cases": explicit_cases(value)} if isinstance(value, dict) and "cases" in value else _checked(value)
 
 
 def build_cases(workload: dict, seed: int) -> list[dict]:
-    """Build request cases with seeded prompt selection and explicit text repetition.
+    """Build ordered explicit cases or select seeded prompts with bounded text repetition.
 
-    Flow: Workload and seed supplied → Check inputs → Select prompts → Add prefix and
-    repetitions → Select output limits → Return cases
+    Flow: Workload and seed supplied → Check inputs → Select explicit cases or seeded prompts →
+    Add prefixes and repetitions → Keep or select output limits → Return cases
     """
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
+    if isinstance(workload, dict) and "cases" in workload:
+        return explicit_cases(workload)
     cfg = _checked(workload)
     rng = random.Random(seed)
     prompts = cfg.get("prompts", WORKLOADS.get(cfg["name"], MEDIUM_PROMPTS if cfg["name"] == "long" else SIMPLE_PROMPTS))
@@ -116,3 +119,48 @@ def build_cases(workload: dict, seed: int) -> list[dict]:
                       if cfg["name"] == "mixed" else cfg["max_tokens"],
                       "priority": cfg["priority"], "prefix_group": group})
     return cases
+
+
+def explicit_cases(workload: dict) -> list[dict]:
+    """Check named cases and expand their explicit text in the supplied order.
+
+    Repetition changes text length. It does not measure tokens.
+    Flow: Case mapping supplied → Check fields and identities → Expand prefix and prompt → Return ordered cases
+    """
+    if set(workload) != {"cases"} or not isinstance(workload["cases"], list) or not 1 <= len(workload["cases"]) <= 100_000:
+        raise ValueError("explicit workload must contain a nonempty cases list only")
+    result, identities, total = [], set(), 0
+    allowed = {"case_id", "prompt", "max_tokens", "priority", "prefix_group", "prefix", "prefix_repeat", "prompt_repeat"}
+    for case in workload["cases"]:
+        if not isinstance(case, dict) or set(case) - allowed:
+            raise ValueError("explicit case contains unsupported fields")
+        identity = case.get("case_id")
+        if not isinstance(identity, str) or not identity.strip() or len(identity) > 100 or identity in identities:
+            raise ValueError("case_id must contain unique text with at most 100 characters")
+        identities.add(identity)
+        for field in ("prompt", "prefix"):
+            if field == "prefix" and field not in case:
+                continue
+            if not isinstance(case.get(field), str) or not case[field].strip():
+                raise ValueError(f"{field} must contain nonempty text")
+        for field, default, maximum in (("max_tokens", None, 100_000), ("priority", 1, 2),
+                                        ("prompt_repeat", 1, 10_000), ("prefix_repeat", 1, 10_000)):
+            value = case.get(field, default)
+            if type(value) is not int or not (0 if field == "priority" else 1) <= value <= maximum:
+                raise ValueError(f"invalid explicit case {field}")
+        if "prefix_repeat" in case and "prefix" not in case:
+            raise ValueError("prefix_repeat requires prefix")
+        group = case.get("prefix_group")
+        if group is not None and (not isinstance(group, str) or not group.strip()):
+            raise ValueError("prefix_group must contain text or null")
+        length = (len(case["prompt"]) + 1) * case.get("prompt_repeat", 1)
+        length += (len(case.get("prefix", "")) + 1) * case.get("prefix_repeat", 1)
+        if length > 100_000 or total + length > 10_000_000:
+            raise ValueError("expanded explicit workload exceeds character limits")
+        prompt = "\n".join([case["prompt"]] * case.get("prompt_repeat", 1))
+        if "prefix" in case:
+            prompt = "\n".join([case["prefix"]] * case.get("prefix_repeat", 1)) + "\n" + prompt
+        total += len(prompt)
+        result.append({"case_id": identity, "prompt": prompt, "max_tokens": case["max_tokens"],
+                       "priority": case.get("priority", 1), "prefix_group": group})
+    return result
