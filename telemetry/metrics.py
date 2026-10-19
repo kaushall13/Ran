@@ -2,7 +2,8 @@
 
 JSON means JavaScript Object Notation. JSONL stores one JSON record per line.
 HTTP means Hypertext Transfer Protocol.
-Schema version 3 adds body size and upload time. Accept version 2 records.
+Schema version 4 adds admission token counts and tokenization time.
+Accept schema versions 2 and 3 without rewriting saved records.
 Keep unknown measurements as null values. Serialize file writes with a thread lock.
 Reject nonfinite measurements before writing a record.
 
@@ -30,7 +31,7 @@ class RequestRecord:
     request record → Writer or summary reads fields
     """
 
-    schema_version: int = 3
+    schema_version: int = 4
     record_kind: str = "benchmark"
     run_id: str | None = None
     case_id: str | None = None
@@ -54,11 +55,17 @@ class RequestRecord:
     deadline_monotonic_s: float | None = None
     total_ms: float | None = None
     upload_ms: float | None = None
+    tokenization_ms: float | None = None
     first_output_ms: float | None = None
     queue_wait_ms: float | None = None
     upstream_ms: float | None = None
     chunk_gaps_ms: list[float] = field(default_factory=list)
     prompt_tokens: int | None = None
+    admission_prompt_tokens: int | None = None
+    admission_count_method: str | None = None
+    requested_output_tokens: int | None = None
+    token_cost: int | None = None
+    reserved_tokens: int | None = None
     completion_tokens: int | None = None
     token_count_method: str | None = None
     engine_ttft_ms: float | None = None
@@ -82,8 +89,8 @@ class RequestRecord:
         finite timing values → Copy and check chunk gaps
         If a field fails: Raise ValueError
         """
-        if type(self.schema_version) is not int or self.schema_version not in (2, 3):
-            raise ValueError("schema_version must be 2 or 3")
+        if type(self.schema_version) is not int or self.schema_version not in (2, 3, 4):
+            raise ValueError("schema_version must be 2, 3, or 4")
         if self.record_kind not in ("benchmark", "service"):
             raise ValueError("record_kind must be benchmark or service")
         if type(self.warmup) is not bool:
@@ -97,18 +104,34 @@ class RequestRecord:
             raise ValueError("body_bytes must be a nonnegative integer or null")
         if self.timeout_stage is not None and (not isinstance(self.timeout_stage, str) or not self.timeout_stage):
             raise ValueError("timeout_stage must contain text or null")
-        for name in ("prompt_tokens", "completion_tokens", "tokens"):
+        for name in ("prompt_tokens", "admission_prompt_tokens", "completion_tokens", "tokens"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError(f"{name} must be a nonnegative integer or null")
+        for name in ("requested_output_tokens", "token_cost", "reserved_tokens"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"{name} must be a positive integer or null")
         for name in (
             "scheduled_monotonic_s", "sent_monotonic_s", "arrival_monotonic_s",
             "admitted_monotonic_s", "dispatched_monotonic_s", "first_output_monotonic_s",
-            "finished_monotonic_s", "deadline_monotonic_s", "total_ms", "upload_ms", "first_output_ms",
+            "finished_monotonic_s", "deadline_monotonic_s", "total_ms", "upload_ms", "tokenization_ms", "first_output_ms",
             "queue_wait_ms", "upstream_ms", "engine_ttft_ms", "engine_tpot_ms",
             "late_send_ms", "ttft_ms", "tpot_ms", "vram_mb", "gpu_util", "throughput_tps",
         ):
             _check_measurement(getattr(self, name), name)
+        if (self.admission_count_method is not None
+                and (not isinstance(self.admission_count_method, str) or not self.admission_count_method)):
+            raise ValueError("admission_count_method must contain text or null")
+        if (self.admission_prompt_tokens is not None
+                and self.requested_output_tokens is not None
+                and self.token_cost is not None
+                and self.token_cost != self.admission_prompt_tokens + self.requested_output_tokens):
+            raise ValueError("token_cost must equal admission_prompt_tokens plus requested_output_tokens")
+        if (self.reserved_tokens is not None
+                and self.token_cost is not None
+                and self.reserved_tokens != self.token_cost):
+            raise ValueError("reserved_tokens must equal token_cost when both values are known")
         self.chunk_gaps_ms = list(self.chunk_gaps_ms)
         for value in self.chunk_gaps_ms:
             _check_measurement(value, "chunk_gaps_ms", allow_none=False)

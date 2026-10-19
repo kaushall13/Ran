@@ -30,7 +30,7 @@ def terminal_record(request_id):
     If no record arrives: Fail test
     """
     cfg = load_service_config(os.getenv("LIVE_SERVICE_CONFIG", "configs/service.yaml"))
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + cfg.cleanup_timeout_s + 1
     while time.monotonic() < deadline:
         if cfg.telemetry_path.exists():
             records = [json.loads(line) for line in cfg.telemetry_path.read_text().splitlines()]
@@ -45,7 +45,7 @@ def terminal_record(request_id):
 def wait_idle(client):
     """Wait for all admission resources to return and require confirmed backend readiness.
 
-    Flow: Service state polled → Zero admission and pending counts checked → Readiness checked →
+    Flow: Service state polled → Zero intake, request, queue, token, and pending counts checked → Readiness checked →
     Empty engine state checked → Return
     If work remains: Retry reconciliation and poll
     If deadline expires: Fail test
@@ -53,7 +53,10 @@ def wait_idle(client):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         health = client.get(f"{SERVICE}/health").json()
-        if health["admission"]["in_flight"] == health["admission"]["queued"] == health["abort_pending"] == 0:
+        if (health["admission"]["in_flight"] == health["admission"]["queued"]
+                == health["admission"]["reserved_tokens_in_flight"]
+                == health["admission"]["intake_in_flight"]
+                == health["abort_pending"] == 0):
             assert client.get(f"{SERVICE}/ready").status_code == 200
             if client.get(f"{ENGINE}/_control/info").json()["active"] == {}:
                 return

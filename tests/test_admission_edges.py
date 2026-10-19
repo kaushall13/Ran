@@ -65,6 +65,84 @@ def test_cancel_after_slot_transfer_returns_capacity():
     asyncio.run(run())
 
 
+def test_weighted_head_withdrawal_dispatches_fitting_successor():
+    """Dispatch a fitting successor after cancellation removes a blocked head.
+
+    Flow: Hold six tokens → Queue blocked head and fitting successor → Cancel head → Check successor owns capacity → Release all
+    """
+    async def run():
+        """Keep the holder active while the ordered head is withdrawn.
+
+        Flow: Reserve six tokens → Queue costs five and one → Cancel five-token head → Check one-token successor transfer → Release
+        """
+        ctrl = AdmissionController(ConcurrencyConfig(max_in_flight=3, max_queued=2,
+                                                      max_tokens_in_flight=10))
+        async with ctrl.slot(token_cost=6):
+            head = ctrl.slot(priority=0, token_cost=5)
+            successor = ctrl.slot(priority=1, token_cost=1)
+            head_task = asyncio.create_task(head.__aenter__())
+            successor_task = asyncio.create_task(successor.__aenter__())
+            async with asyncio.timeout(1):
+                while ctrl.snapshot()["queued"] != 2:
+                    await asyncio.sleep(0)
+            head_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await head_task
+            await asyncio.wait_for(successor_task, 1)
+            snap = ctrl.snapshot()
+            assert snap["in_flight"] == 2
+            assert snap["reserved_tokens_in_flight"] == 7
+            assert snap["queued"] == 0
+            await successor.__aexit__(None, None, None)
+        snap = ctrl.snapshot()
+        assert snap["in_flight"] == snap["reserved_tokens_in_flight"] == 0
+
+    asyncio.run(run())
+
+
+def test_weighted_cancel_after_transfer_returns_exact_cost_once():
+    """Return a transferred token cost once when its waiter is cancelled before resuming.
+
+    Flow: Reserve three tokens → Queue four-token waiter → Transfer cost → Cancel waiter → Check zero ownership
+    """
+    async def run():
+        """Cancel a weighted waiter immediately after the controller transfers ownership.
+
+        Flow: Acquire three-token slot → Queue four-token slot → Release holder → Cancel waiter → Check both counters
+        """
+        ctrl = AdmissionController(ConcurrencyConfig(max_in_flight=1, max_queued=1,
+                                                      max_tokens_in_flight=10))
+        holder = ctrl.slot(token_cost=3)
+        await holder.__aenter__()
+        waiter = ctrl.slot(token_cost=4)
+        waiting = asyncio.create_task(waiter.__aenter__())
+        async with asyncio.timeout(1):
+            while ctrl.snapshot()["queued"] != 1:
+                await asyncio.sleep(0)
+        transferred = ctrl._waiters[0][2].future
+        transfer_snapshot = []
+
+        def cancel_after_transfer(_):
+            transfer_snapshot.append(ctrl.snapshot())
+            waiting.cancel()
+
+        transferred.add_done_callback(cancel_after_transfer)
+        await holder.__aexit__(None, None, None)
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert transfer_snapshot[0]["in_flight"] == 1
+        assert transfer_snapshot[0]["reserved_tokens_in_flight"] == 4
+        assert transferred.done()
+        assert not transferred.cancelled()
+        assert transferred.exception() is None
+        snap = ctrl.snapshot()
+        assert snap["in_flight"] == 0
+        assert snap["reserved_tokens_in_flight"] == 0
+        assert snap["queued"] == 0
+
+    asyncio.run(run())
+
+
 def test_repeated_cancellation_during_waiter_cleanup():
     """Complete waiter removal despite a second cancellation while the admission lock is held.
 

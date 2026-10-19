@@ -4,9 +4,10 @@ HTTP means Hypertext Transfer Protocol.
 Use one HTTP client for the selected backend. Always request an upstream stream.
 Keep request handles until completion or confirmed engine cancellation.
 Use an explicit transport capacity for benchmark calls.
+Use a separate token connection pool for native prompt counts.
 
-Flow: Service opens shared client → Checked request dispatched → Engine events converted →
-Completion recorded → Transport closed
+Flow: Service opens both clients → Native count runs before admission → Generation request sent →
+Engine events converted → Completion recorded → Both clients closed
 If work stops early: Abort requested → Adapter confirmation checked → Cleanup result
 returned
 """
@@ -15,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from collections.abc import AsyncIterator
 from typing import Any
+import json
+import math
 import time
 
 import httpx
@@ -22,6 +25,10 @@ import httpx
 from .config import ServiceConfig
 from .request import InferenceRequest
 from .streaming import StreamEvent, StreamError, collect_text, decode_events
+from .timeout import ExecutionTimeout
+
+_MAX_TOKEN_RESPONSE_BYTES = 2 * 1024 * 1024
+_TOKEN_CONNECTIONS = 2
 
 
 class BackendError(Exception):
@@ -35,6 +42,14 @@ class BackendInputError(BackendError):
     """Report input that the engine rejects before generation.
 
     Flow: Engine rejects input → Error created → Caller handles input failure
+    """
+
+
+class TokenizerUnavailable(BackendError):
+    """Report a failed or invalid native tokenizer response.
+
+    Flow: Tokenizer request sent → Endpoint or response check fails → Raise tokenizer error →
+    Service returns tokenizer_unavailable
     """
 
 
@@ -70,20 +85,105 @@ class EngineClient:
         self.root_url = cfg.base_url.rstrip("/").removesuffix("/v1")
         self._transport = transport
         self.http: httpx.AsyncClient | None = None
+        self.token_http: httpx.AsyncClient | None = None
 
     async def open(self, *, max_connections: int | None = None) -> None:
         """Create the shared client with a checked connection limit and connection time.
 
-        Flow: Stored settings read → Select and check connection limit → Shared asynchronous client created
+        Flow: Stored settings read → Select and check connection limits → Generation and token clients created
         """
         limit = self.cfg.admission.max_in_flight + 4 if max_connections is None else max_connections
         if type(limit) is not int or limit < 1:
             raise ValueError("max_connections must be a positive integer")
-        self.http = httpx.AsyncClient(
-            transport=self._transport, timeout=httpx.Timeout(None, connect=5.0, pool=5.0),
-            limits=httpx.Limits(max_connections=limit),
-            trust_env=False,
+        try:
+            self.http = httpx.AsyncClient(
+                transport=self._transport, timeout=httpx.Timeout(None, connect=5.0, pool=5.0),
+                limits=httpx.Limits(max_connections=limit),
+                trust_env=False,
+            )
+            self.token_http = httpx.AsyncClient(
+                transport=self._transport,
+                timeout=httpx.Timeout(None, connect=5.0, pool=5.0),
+                limits=httpx.Limits(max_connections=_TOKEN_CONNECTIONS,
+                                    max_keepalive_connections=_TOKEN_CONNECTIONS),
+                trust_env=False,
+            )
+        except BaseException:
+            for client in (self.token_http, self.http):
+                if client is not None:
+                    try:
+                        await client.aclose()
+                    except BaseException:
+                        pass
+            self.token_http = self.http = None
+            raise
+
+    async def count_prompt_tokens(self, prompt: str, timeout_s: float) -> int:
+        """Count prompt tokens through the selected engine's native endpoint.
+
+        Flow: Prompt and timeout received → Select runtime endpoint and payload → Send with a
+        separate bounded client → Read at most two mebibytes → Check count fields → Return count
+        If the request times out: Raise ExecutionTimeout at tokenization
+        If the endpoint or response is invalid: Raise TokenizerUnavailable
+        """
+        if self.token_http is None:
+            raise TokenizerUnavailable("tokenizer client is closed")
+        if not isinstance(prompt, str) or not prompt:
+            raise ValueError("prompt must contain text")
+        if (type(timeout_s) not in (int, float)
+                or not math.isfinite(timeout_s) or timeout_s <= 0):
+            raise ValueError("timeout_s must be positive")
+        path = "/tokenize" if self.cfg.runtime == "vllm" else "/v1/tokenize"
+        payload = {"model": self.cfg.model["served_model_name"], "prompt": prompt,
+                   "add_special_tokens": True}
+        request = self.token_http.build_request(
+            "POST", f"{self.root_url}{path}", json=payload,
+            headers={"Accept-Encoding": "identity"}, timeout=timeout_s,
         )
+        response = None
+        primary_error: BaseException | None = None
+        try:
+            response = await self.token_http.send(request, stream=True)
+            if not response.is_success:
+                raise TokenizerUnavailable(f"tokenizer endpoint returned {response.status_code}")
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            if encoding not in ("", "identity"):
+                raise TokenizerUnavailable("tokenizer response must use identity encoding")
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > _MAX_TOKEN_RESPONSE_BYTES:
+                    raise TokenizerUnavailable("tokenizer response exceeds two mebibytes")
+                body.extend(chunk)
+            try:
+                data = json.loads(body)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise TokenizerUnavailable("tokenizer response is not valid JSON") from error
+            if not isinstance(data, dict):
+                raise TokenizerUnavailable("tokenizer response must be an object")
+            count, tokens = data.get("count"), data.get("tokens")
+            if type(count) is not int or count < 0:
+                raise TokenizerUnavailable("tokenizer count must be a nonnegative integer")
+            if (not isinstance(tokens, list)
+                    or any(type(token) is not int or token < 0 for token in tokens)
+                    or len(tokens) != count):
+                raise TokenizerUnavailable("tokenizer token list does not match its count")
+            return count
+        except httpx.TimeoutException as error:
+            primary_error = ExecutionTimeout("tokenization exceeded its time limit", stage="tokenization")
+            raise primary_error from error
+        except httpx.HTTPError as error:
+            primary_error = TokenizerUnavailable("tokenizer transport failed")
+            raise primary_error from error
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            if response is not None:
+                try:
+                    await response.aclose()
+                except Exception as error:
+                    if primary_error is None:
+                        raise TokenizerUnavailable("tokenizer response could not close") from error
 
     async def ready(self) -> bool:
         """Check backend health, served model identity, and the control adapter version.
@@ -161,7 +261,7 @@ class EngineClient:
 
         Flow: Response checked → Events decoded → Engine output converted to text deltas and usage →
         Events yielded → End marker sets completion
-        If engine reports failure or invalid output: Raise input, stream, or backend error
+        If the engine reports an abort or invalid output: Raise input, stream, or backend error
         On exit: Close response
         """
         if handle.response is None:
@@ -192,7 +292,15 @@ class EngineClient:
                     normalized = {"text": cumulative[len(previous):]}
                     previous = cumulative
                     meta = data.get("meta_info", {})
-                    if meta.get("finish_reason") is not None:
+                    finish_reason = meta.get("finish_reason")
+                    if (isinstance(finish_reason, dict)
+                            and finish_reason.get("type") == "abort"):
+                        status = finish_reason.get("status_code")
+                        message = finish_reason.get("message")
+                        if status in (400, 413, 422):
+                            raise BackendInputError(str(message or "engine rejected input"))
+                        raise StreamError(str(message or "engine aborted request"))
+                    if finish_reason is not None:
                         normalized["usage"] = {k: meta.get(k) for k in ("prompt_tokens", "completion_tokens")}
                 if not isinstance(normalized["text"], str):
                     raise StreamError("engine text must contain a string")
@@ -256,8 +364,18 @@ class EngineClient:
     async def close(self) -> None:
         """Close all pooled connections when the service stops.
 
-        Flow: Shared client checked → Open connections closed → Client reference cleared
+        Flow: Both clients checked → Attempt token and generation closure → Clear both references → Raise first closure failure
         """
-        if self.http is not None:
-            await self.http.aclose()
-            self.http = None
+        failure = None
+        for client_name in ("token_http", "http"):
+            client = getattr(self, client_name)
+            if client is not None:
+                try:
+                    await client.aclose()
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                finally:
+                    setattr(self, client_name, None)
+        if failure is not None:
+            raise failure

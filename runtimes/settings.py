@@ -24,6 +24,10 @@ def check_engine_settings(cfg: dict) -> None:
         value = cfg.get(key, default)
         if type(value) is not int or value <= 0 or (key == "port" and value > 65535):
             raise ValueError(f"invalid engine setting: {key}")
+    max_prompt_tokens = cfg.get("max_prompt_tokens")
+    if (max_prompt_tokens is not None
+            and (type(max_prompt_tokens) is not int or not 1 <= max_prompt_tokens <= cfg.get("max_model_len", 4096))):
+        raise ValueError("max_prompt_tokens must be within the model context")
     if cfg.get("tensor_parallel_size", 1) != 1:
         raise ValueError("this service requires one GPU")
     fraction = cfg.get("gpu_memory_utilization", 0.85)

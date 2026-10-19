@@ -11,7 +11,7 @@ import asyncio
 import httpx
 import pytest
 
-from inference.client import EngineClient, RequestHandle
+from inference.client import BackendInputError, EngineClient, RequestHandle
 from inference.request import InferenceRequest
 from inference.streaming import StreamError, collect_text, decode_events
 from tests.test_api import settings
@@ -105,4 +105,44 @@ def test_split_transport_and_usage_only_events(tmp_path):
         assert result == {"text": "hi", "usage": {"completion_tokens": 1}}
         assert handle.completed
         await client.close()
+    asyncio.run(run())
+
+
+def test_sglang_abort_event_is_not_reported_as_completion(tmp_path):
+    """Raise a typed input error when SGLang aborts a request inside a stream.
+
+    Flow: SGLang abort event received → Placeholder usage ignored → Input error raised →
+    Request stays incomplete
+    """
+    async def run():
+        """Send a controlled SGLang abort event and inspect its result.
+
+        Flow: SGLang settings selected → Abort stream returned → Typed failure checked → Client closed
+        """
+        cfg = settings(tmp_path)
+        cfg.runtime = "sglang"
+        cfg.model["runtime"] = "sglang"
+        cfg.model["served_model_name"] = "qwen3.5-0.8b-sglang"
+
+        async def response(request):
+            """Return an aborted generation with placeholder token usage.
+
+            Flow: Generation path received → Abort metadata encoded → Stream response returned
+            """
+            if request.url.path == "/generate":
+                body = ('data: {"text":"","meta_info":{"prompt_tokens":1,"completion_tokens":1,'
+                        '"finish_reason":{"type":"abort","status_code":400,"message":"input too long"}}}\n\n'
+                        'data: [DONE]\n\n')
+                return httpx.Response(200, text=body)
+            return httpx.Response(200, json={"confirmed": True})
+
+        client = EngineClient(cfg, transport=httpx.MockTransport(response))
+        await client.open()
+        handle = RequestHandle(InferenceRequest(prompt="x", max_tokens=1), client)
+        await client.open_request(handle.request, 1, handle)
+        with pytest.raises(BackendInputError, match="input too long"):
+            await collect_text(client.stream(handle))
+        assert not handle.completed
+        await client.close()
+
     asyncio.run(run())

@@ -4,8 +4,8 @@ HTTP means Hypertext Transfer Protocol. SSE means server-sent events.
 Limit body bytes and upload time before schema parsing. Start the request deadline at arrival.
 Hold admission through stream delivery and engine cleanup. Record one final outcome per request.
 
-Flow: Read settings → Open shared client → Limit and read request body → Check request schema →
-Create deadline and session → Acquire admission → Check backend readiness → Open upstream response → Read events →
+Flow: Read settings → Open both clients → Limit and read request body → Check request schema →
+Create deadline and session → Count prompt → Check token limits → Acquire admission → Check backend readiness → Open upstream response → Read events →
 Observe output and usage → Deliver text or events → Confirm cleanup → Release or retain slot → Record final outcome
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -29,11 +29,12 @@ from starlette.exceptions import HTTPException
 
 from telemetry.metrics import record_outcome
 from .cancellation import ClientDisconnected, cancel_and_wait, run_with_deadline, watch_disconnect
-from .client import BackendError, BackendInputError, EngineClient, RequestHandle
+from .client import (BackendError, BackendInputError, EngineClient, RequestHandle,
+                     TokenizerUnavailable)
 from .concurrency import AdmissionController, AdmissionRejected, QueueTimeout, finish_cleanup
 from .config import ServiceConfig, load_service_config, validate_service_config
 from .intake import RequestContext, RequestIntakeMiddleware
-from .request import InferenceRequest
+from .request import InferenceRequest, TokenCapacityError
 from .streaming import StreamError, StreamEvent, collect_text, encode_event
 from .timeout import ExecutionTimeout, check, compute_deadline, queue_budget_s
 
@@ -71,7 +72,7 @@ class GenRequest(BaseModel):
 class RequestSession:
     """Own request resources from arrival through the final record.
 
-    Flow: Request session created from intake context → Store disconnect watcher → Store slot and handle → Complete generation or cleanup → Write one final record
+    Flow: Request session created from intake context → Store output limit and disconnect watcher → Count and reserve tokens → Store slot and handle → Complete generation or cleanup → Write one final record
     """
 
     request: InferenceRequest
@@ -94,6 +95,12 @@ class RequestSession:
     body_bytes: int | None = None
     upload_ms: float | None = None
     timeout_stage: str | None = None
+    admission_prompt_tokens: int | None = None
+    admission_count_method: str | None = None
+    requested_output_tokens: int | None = None
+    token_cost: int | None = None
+    reserved_tokens: int | None = None
+    tokenization_ms: float | None = None
 
     async def events(self):
         """Observe upstream text and usage without changing engine events.
@@ -121,6 +128,33 @@ class RequestSession:
             if self.upstream_finished_at is None:
                 self.upstream_finished_at = time.monotonic()
             await finish_cleanup(upstream.aclose())
+
+    async def prepare_tokens(self) -> int:
+        """Count the prompt and check its reservation before admission.
+
+        Flow: Request deadline checked → Native count requested → Count duration recorded → Frozen request updated → Capacity checked → Cost returned
+        On timeout: Record count duration → Raise tokenization timeout
+        """
+        started = time.monotonic()
+        try:
+            remaining = check(self.request.deadline, "tokenization")
+            budget = min(self.service.cfg.tokenization_timeout_s, remaining)
+            deadline = started + budget
+            prompt_tokens = await run_with_deadline(
+                self.service.client.count_prompt_tokens(self.request.prompt, budget),
+                deadline, self.disconnect)
+        except ExecutionTimeout as error:
+            raise ExecutionTimeout(str(error), stage="tokenization") from error
+        finally:
+            self.tokenization_ms = (time.monotonic() - started) * 1000.0
+        self.request = replace(self.request, prompt_tokens=prompt_tokens)
+        self.admission_prompt_tokens = prompt_tokens
+        self.admission_count_method = f"{self.service.cfg.runtime}_native_tokenize"
+        self.token_cost = self.request.token_cost
+        cfg = self.service.cfg
+        return self.request.check_token_capacity(
+            cfg.model["max_model_len"], cfg.admission.max_tokens_in_flight,
+            cfg.model.get("max_prompt_tokens"))
 
     async def finish(self, outcome: str) -> None:
         """Complete resource cleanup and record one outcome through repeated task cancellation.
@@ -164,6 +198,12 @@ class RequestSession:
             "body_bytes": self.body_bytes,
             "upload_ms": self.upload_ms,
             "timeout_stage": self.timeout_stage,
+            "admission_prompt_tokens": self.admission_prompt_tokens,
+            "admission_count_method": self.admission_count_method,
+            "requested_output_tokens": self.requested_output_tokens,
+            "token_cost": self.token_cost,
+            "reserved_tokens": self.reserved_tokens,
+            "tokenization_ms": self.tokenization_ms,
             "deadline_monotonic_s": self.request.deadline,
             "admitted_monotonic_s": self.admitted_at,
             "dispatched_monotonic_s": self.dispatched_at,
@@ -237,6 +277,10 @@ def _error(error: BaseException) -> tuple[int, str, dict[str, str]]:
         return 499, "cancelled", {}
     if isinstance(error, BackendInputError):
         return 422, "invalid_input", {}
+    if isinstance(error, TokenCapacityError):
+        return 422, error.reason, {}
+    if isinstance(error, TokenizerUnavailable):
+        return 503, "tokenizer_unavailable", {}
     return 503, "backend_error", {}
 
 
@@ -402,7 +446,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
     async def generate(req: GenRequest, request: Request) -> Response:
         """Check input, acquire admission, and execute within one deadline. Preserve ownership through cleanup.
 
-        Flow: Intake context received → Reuse its identity and arrival time → Set deadline → Check input and pending work → Acquire slot → Run request → Return response
+        Flow: Intake context received → Reuse its identity and arrival time → Set deadline → Check input and pending work → Prepare token cost → Acquire both capacities → Run request → Return response
         At completion or failure: Finish session unless stream response owns cleanup
         If request fails: Map error → Return field, retry, or timeout response
         If caller disconnects: Return without transport writes
@@ -418,6 +462,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
             run_id=None if context is None else context.run_id,
             client_request_id=None if context is None else context.client_request_id,
             warmup=False if context is None else context.warmup,
+            requested_output_tokens=req.max_tokens,
             body_bytes=None if context is None else context.body_bytes,
             upload_ms=None if context is None else context.upload_ms)
         outcome = "completed"
@@ -430,7 +475,12 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
                     "msg": f"max_tokens must be <= {cfg.max_output_tokens}"}]}, status_code=422)
             if state.pending:
                 raise BackendError("engine cleanup is pending")
-            slot = state.controller.slot(req.priority, queue_budget_s(envelope.deadline, cfg.admission.max_queue_wait_s))
+
+            token_cost = await session.prepare_tokens()
+            envelope = session.request
+            slot = state.controller.slot(req.priority,
+                queue_budget_s(envelope.deadline, cfg.admission.max_queue_wait_s),
+                token_cost=token_cost)
 
             async def acquire() -> None:
                 """Acquire admission and store ownership before another task can cancel this operation.
@@ -440,6 +490,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
                 """
                 await slot.__aenter__()
                 session.slot, session.admitted_at = slot, time.monotonic()
+                session.reserved_tokens = session.token_cost
 
             try:
                 await run_with_deadline(acquire(), envelope.deadline, session.disconnect)
@@ -472,6 +523,8 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
             body = {"reason": outcome, "request_id": envelope.request_id}
             if isinstance(error, BackendInputError):
                 body["detail"] = [{"loc": ["body"], "msg": str(error)}]
+            elif isinstance(error, TokenCapacityError):
+                body["detail"] = [{"loc": ["body", "prompt"], "msg": str(error)}]
             return JSONResponse(body,
                                 status_code=status, headers=headers)
         finally:

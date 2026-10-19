@@ -74,7 +74,7 @@ def test_shared_record_defaults_and_chunk_ownership():
     assert RequestMetrics is RequestRecord
     assert TelemetryRecord is RequestRecord
     value = RequestRecord()
-    assert value.schema_version == 3
+    assert value.schema_version == 4
     assert value.outcome is None
     for name in ("total_ms", "ttft_ms", "tpot_ms", "tokens", "vram_mb", "gpu_util",
                  "throughput_tps", "completion_tokens", "engine_ttft_ms"):
@@ -125,13 +125,29 @@ def test_service_outcome_uses_shared_schema_and_preserves_null(tmp_path):
                           "finished_monotonic_s": 12.0, "abort_confirmed": None})
     row = json.loads(path.read_text())
     assert row["record_kind"] == "service"
-    assert row["schema_version"] == 3
+    assert row["schema_version"] == 4
     assert row["request_id"] == "one"
     assert row["total_ms"] is None
     assert row["completion_tokens"] is None
     with pytest.raises(TypeError):
         record_outcome(path, {"unrecognized_measurement": 3})
     assert len(path.read_text().splitlines()) == 1
+
+
+def test_old_records_remain_readable_and_token_fields_are_checked():
+    """Read legacy records and validate schema 4 admission fields.
+
+    Flow: Version 3 record loaded → Missing new fields remain null → Valid admission cost checked → Invalid cost rejected
+    """
+    legacy = RequestRecord(schema_version=3, outcome="completed")
+    assert legacy.admission_prompt_tokens is None
+    value = RequestRecord(admission_prompt_tokens=5, requested_output_tokens=3,
+                          token_cost=8, reserved_tokens=8, tokenization_ms=1.5)
+    assert value.token_cost == value.admission_prompt_tokens + value.requested_output_tokens
+    with pytest.raises(ValueError, match="token_cost"):
+        RequestRecord(admission_prompt_tokens=5, requested_output_tokens=3, token_cost=7)
+    with pytest.raises(ValueError, match="tokenization_ms"):
+        RequestRecord(tokenization_ms=float("nan"))
 
 
 def test_latency_excludes_failures_warmup_and_unknown_outcomes():

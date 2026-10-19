@@ -4,8 +4,8 @@ TTFT means time to first token. TPOT means time per output token after the first
 Keep unknown measurements as null values. Exclude warmup from measured summaries.
 Use successful requests for latency. Use all measured outcomes for failure counts.
 
-Flow: Shared records supplied → Exclude warmup → Count outcomes → Summarize successful
-latency → Calculate throughput over an explicit run window
+Flow: Shared records supplied → Exclude warmup → Count outcomes → Summarize request and
+count latency → Calculate throughput over an explicit run window
 """
 from __future__ import annotations
 
@@ -118,8 +118,8 @@ def summarize(metrics: Iterable[RequestRecord | Mapping[str, Any]]) -> dict:
 
     Legacy timing fields remain separately named. Missing values do not increase a sample count.
 
-    Flow: Records supplied → Check fields → Count measured outcomes → Select successful records
-    → Summarize each timing boundary → Report legacy sample counts → Return summary
+    Flow: Records supplied → Check fields → Count measured outcomes → Select request and count
+    samples → Summarize timing boundaries → Return summary and coverage
     """
     rows = _records(metrics)
     outcomes = _outcome_counts(rows)
@@ -128,6 +128,18 @@ def summarize(metrics: Iterable[RequestRecord | Mapping[str, Any]]) -> dict:
     for name in ("total_ms", "first_output_ms", "queue_wait_ms", "upstream_ms",
                  "engine_ttft_ms", "engine_tpot_ms"):
         result[name] = latency_summary(getattr(row, name) for row in successful)
+    count_attempts = [row for row in rows if not row.warmup and
+                      (row.tokenization_ms is not None or row.admission_prompt_tokens is not None)]
+    counted = [row for row in count_attempts if row.admission_prompt_tokens is not None]
+    failed_counts = [row for row in count_attempts if row.admission_prompt_tokens is None]
+    result["tokenization_ms"] = latency_summary(row.tokenization_ms for row in counted)
+    result["failed_tokenization_ms"] = latency_summary(row.tokenization_ms for row in failed_counts)
+    result["tokenization_coverage"] = {
+        "attempted": len(count_attempts),
+        "counted": len(counted),
+        "failed": len(failed_counts),
+        "not_attempted": outcomes["n"] - len(count_attempts),
+    }
     result["ttft_ms"] = latency_summary((row.ttft_ms for row in successful), (50, 95))
     for name, output in (("tpot_ms", "mean_tpot_ms"), ("throughput_tps", "mean_throughput_tps")):
         known = [getattr(row, name) for row in successful if getattr(row, name) is not None]

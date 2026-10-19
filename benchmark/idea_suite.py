@@ -31,7 +31,8 @@ from .runner import load_experiment_config, run_experiment
 from .workloads import build_cases
 
 QUANTILES = (10, 50, 90)
-TIMINGS = ("total_ms", "first_output_ms", "queue_wait_ms", "upstream_ms", "upload_ms", "late_send_ms")
+TIMINGS = ("total_ms", "first_output_ms", "queue_wait_ms", "upstream_ms", "upload_ms", "tokenization_ms", "late_send_ms")
+ADMISSION_COUNTS = ("admission_prompt_tokens", "requested_output_tokens", "token_cost", "reserved_tokens")
 HARDWARE = ("used_mib", "temp_c", "power_w", "utilization_pct")
 PROTOCOL = {"version": 1, "cache_policy": "No engine or cache reset between profiles or repeats.",
             "timing": "Client send to first nonempty text and terminal response; successful requests only."}
@@ -94,20 +95,48 @@ def load_suite(source: str | Path | dict) -> dict:
 def summarize_rows(rows: list[dict]) -> dict:
     """Keep completion timing separate from failures and missing measurements.
 
-    Flow: Measured records supplied → Count outcomes → Summarize successful timings and actual tokens → Return coverage and values
+    Flow: Records supplied → Count outcomes → Separate timing outcomes → Compare admission and actual counts → Return coverage and values
     """
     measured = [row for row in rows if not row.get("warmup")]
     successful = [row for row in measured if row.get("outcome") == "completed"]
     result = {"outcomes": summarize_outcomes(measured)}
     for name in TIMINGS:
+        if name == "tokenization_ms":
+            continue
         result[name] = latency_summary((row.get(name) for row in successful), QUANTILES)
+    count_attempts = [row for row in measured
+                      if row.get("tokenization_ms") is not None or row.get("admission_prompt_tokens") is not None]
+    successful_counts = [row for row in count_attempts if row.get("admission_prompt_tokens") is not None]
+    failed_counts = [row for row in count_attempts if row.get("admission_prompt_tokens") is None]
+    result["tokenization_ms"] = latency_summary(
+        (row.get("tokenization_ms") for row in successful_counts), QUANTILES)
     result["chunk_gaps_ms"] = latency_summary((gap for row in successful for gap in row.get("chunk_gaps_ms", [])), QUANTILES)
     result["failed_total_ms"] = latency_summary((row.get("total_ms") for row in measured if row.get("outcome") != "completed"), QUANTILES)
+    result["tokenization_coverage"] = {
+        "attempted": len(count_attempts),
+        "counted": len(successful_counts),
+        "failed": len(failed_counts),
+        "not_attempted": len(measured) - len(count_attempts),
+    }
+    result["failed_tokenization_ms"] = latency_summary(
+        (row.get("tokenization_ms") for row in failed_counts), QUANTILES)
     for name in ("prompt_tokens", "completion_tokens", "body_bytes"):
         values = [row[name] for row in successful if row.get(name) is not None]
         result[name] = {"known_requests": len(values), "successful_requests": len(successful),
                         "sum": sum(values) if values else None,
                         "distribution": latency_summary(values, QUANTILES)}
+    result["admission"] = {}
+    for name in ADMISSION_COUNTS:
+        values = [row[name] for row in measured if row.get(name) is not None]
+        result["admission"][name] = {"known_requests": len(values), "measured_requests": len(measured),
+                                     "sum": sum(values) if values else None,
+                                     "distribution": latency_summary(values, QUANTILES)}
+    pairs = [row for row in successful if row.get("admission_prompt_tokens") is not None
+             and row.get("prompt_tokens") is not None]
+    result["admission_parity"] = {"completed_requests": len(successful), "known_pairs": len(pairs),
+                                  "missing_pairs": len(successful) - len(pairs),
+                                  "mismatches": sum(row["admission_prompt_tokens"] != row["prompt_tokens"] for row in pairs)}
+    result["admission_count_methods"] = dict(Counter(row.get("admission_count_method") or "unknown" for row in measured))
     result["abort_confirmed"] = dict(Counter(str(row.get("abort_confirmed")) for row in measured))
     return result
 
@@ -115,7 +144,7 @@ def summarize_rows(rows: list[dict]) -> dict:
 def summarize_run(directory: Path, cases: list[dict]) -> dict:
     """Read raw run artifacts and check complete normal-case coverage.
 
-    Flow: Read records, samples, and manifest → Summarize profile and cases → Check context usage → Return run evidence
+    Flow: Read run artifacts → Summarize timings and counts → Check context and count parity → Return run evidence
     """
     manifest = read_json(directory / "manifest.json")
     summary = read_json(directory / "summary.json")
@@ -137,6 +166,11 @@ def summarize_run(directory: Path, cases: list[dict]) -> dict:
     result["context_check"] = {"known_requests": len(known), "measured_requests": len(measured), "context_limit": limit,
                                "over_capacity": [row["case_id"] for row in known
                                                  if limit is not None and row["prompt_tokens"] + requested[row["case_id"]] > limit]}
+    result["admission_parity"] = {**result["metrics"]["admission_parity"],
+                                  "mismatch_cases": [{"case_id": row["case_id"], "admission_prompt_tokens": row["admission_prompt_tokens"],
+                                                      "prompt_tokens": row["prompt_tokens"]} for row in measured
+                                                     if row.get("outcome") == "completed" and row.get("admission_prompt_tokens") is not None
+                                                     and row.get("prompt_tokens") is not None and row["admission_prompt_tokens"] != row["prompt_tokens"]]}
     return result
 
 
@@ -262,7 +296,7 @@ def save_suite(directory: Path, data: dict) -> None:
              "The p10, p50, and p90 values represent the 10th, 50th, and 90th percentiles.",
              "Timing columns use milliseconds. Rate columns use requests or output tokens per second.",
              "This report describes observed samples. It does not establish statistical significance or numerical output quality.",
-             "Normal timing percentiles use completed requests. Failure timing appears separately in suite.json.",
+             "Request timing percentiles use completed requests. Count timing uses successful counts; failed count timing appears separately.",
              "First output measures client send to first nonempty text. Chunk gaps do not measure exact token gaps.",
              "Each profile uses separate warmup. The engine cache remains warm between profiles and repeats.",
              "Prefix cases do not isolate prefix-cache benefit. Missing measurements remain null.",
@@ -273,10 +307,32 @@ def save_suite(directory: Path, data: dict) -> None:
         timings = [" / ".join(display(metrics[name].get(f"p{q}")) for q in QUANTILES) for name in ("total_ms", "first_output_ms")]
         counts = metrics["outcomes"]
         lines.append(f"| {run['profile']} | {run['repeat']} | {counts['completed']} / {counts['n']} | {display(rate.get('requests_per_s'))} | {display(rate.get('output_tokens_per_s'))} | {timings[0]} | {timings[1]} |")
+    lines += ["", "## Token admission evidence", "",
+              "Tokenization time includes the native count call and its local connection wait.",
+              "Admission counts describe the admission decision. Actual token usage describes generation.",
+              "Admission count distributions include rejected requests. Count timing includes successful counts before later request failures.",
+              "Count coverage separates attempts, successful counts, failed counts, and requests without counting.",
+              "Missing fields in older records remain null. Missing count pairs do not establish count agreement.",
+              "Reservations describe acquired ownership. They do not measure current device memory.", "",
+              "| Profile | Repeat | Count p10/p50/p90 ms | Counted / attempted | Failed counts | Not counted | Admission count samples / measured | Known pairs / completed | Missing pairs | Mismatches |",
+              "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for run in data["runs"]:
+        metrics = run["metrics"]
+        timing = metrics["tokenization_ms"]
+        counts = metrics["admission"]["admission_prompt_tokens"]
+        coverage = metrics["tokenization_coverage"]
+        parity = metrics["admission_parity"]
+        formatted = " / ".join(display(timing[f"p{q}"]) for q in QUANTILES)
+        lines.append(f"| {run['profile']} | {run['repeat']} | {formatted} | {coverage['counted']} / {coverage['attempted']} | {metrics['failed_tokenization_ms']['n']} | {coverage['not_attempted']} | {counts['known_requests']} / {counts['measured_requests']} | {parity['known_pairs']} / {parity['completed_requests']} | {parity['missing_pairs']} | {parity['mismatches']} |")
     lines += ["", "## Repeat medians and observed ranges", "", "Each value retains all repeat values in suite.json.", "",
               "| Profile | Metric | Repeat values | Median | Observed range |", "|---|---|---|---:|---|"]
     visible = ("throughput.requests_per_s", "throughput.output_tokens_per_s", "metrics.total_ms.p50",
                "metrics.first_output_ms.p50", "metrics.queue_wait_ms.p50", "metrics.upload_ms.p50",
+               "metrics.tokenization_ms.p50", "metrics.failed_tokenization_ms.p50",
+               "metrics.tokenization_coverage.attempted", "metrics.tokenization_coverage.counted",
+               "metrics.tokenization_coverage.failed", "metrics.tokenization_coverage.not_attempted",
+               "metrics.admission.admission_prompt_tokens.known_requests", "metrics.admission.token_cost.sum",
+               "metrics.admission.reserved_tokens.sum", "metrics.admission_parity.missing_pairs", "metrics.admission_parity.mismatches",
                "metrics.outcomes.failed", "metrics.completion_tokens.sum", "hardware.used_mib.max")
     for profile, metrics in data["aggregate"].items():
         for name in visible:
@@ -431,7 +487,8 @@ async def run_suite(source: str | Path | dict, *, label: str, service_config: st
             "measurement_protocol": PROTOCOL,
             "settings": {"runtime": service.runtime, "engine": service.model, "admission": asdict(service.admission),
                          "timeouts": asdict(service.timeouts), "request": {"max_output_tokens": service.max_output_tokens,
-                         "max_body_bytes": service.max_body_bytes, "max_upload_s": service.max_upload_s},
+                         "max_body_bytes": service.max_body_bytes, "max_upload_s": service.max_upload_s,
+                         "tokenization_timeout_s": service.tokenization_timeout_s},
                          "cleanup_timeout_s": service.cleanup_timeout_s},
             "identity": None, "runs": [], "protection": {"status": "not_requested"}, "comparison": None}
     save_suite(directory, data)

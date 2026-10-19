@@ -1,4 +1,4 @@
-"""Limit active engine calls, queued waiters, and request intake.
+"""Limit request intake, active calls, queued waiters, and reserved tokens.
 
 Equal-priority waiters keep arrival order.
 The asynchronous controller uses tasks and futures.
@@ -6,8 +6,8 @@ The synchronous controller uses threads and a condition.
 The service holds a slot until engine work or confirmed cleanup finishes.
 GPU means graphics processing unit.
 
-Flow: Request arrives → Check intake capacity → Read and validate body → Check priority and wait budget →
-Admit or queue → Caller completes work or cleanup → Release intake and engine capacity
+Flow: Request arrives → Check intake capacity → Read and validate body → Check priority, token cost, and wait budget →
+Admit or queue → Caller completes work or cleanup → Release intake, request, and token capacity
 If admission fails: Reject, expire, or cancel waiter → Remove waiter → Report outcome
 """
 from __future__ import annotations
@@ -82,7 +82,7 @@ class QueueTimeout(Exception):
 
 @dataclass
 class ConcurrencyConfig:
-    """Store intake and admission limits for one backend.
+    """Store intake, request, queue, and token limits for one backend.
 
     Flow: Limits supplied or defaulted → Store fields → __post_init__ checks values →
     Configuration available
@@ -93,11 +93,12 @@ class ConcurrencyConfig:
     max_queue_wait_s: float = 30.0
     retry_after_s: float = 1.0
     max_intake: int = 16
+    max_tokens_in_flight: int | None = None
 
     def __post_init__(self) -> None:
         """Reject invalid capacity values and nonfinite wait limits.
 
-        Flow: Limits received → Check integer capacities → Check intake against active limit → Check finite wait limit → Check retry delay → Accept limits
+        Flow: Limits received → Check integer capacities → Check optional token budget → Check intake, wait, and retry limits → Accept limits
         If a limit fails: Limit check → Raise ValueError
         """
         if type(self.max_in_flight) is not int or self.max_in_flight < 1:
@@ -106,6 +107,9 @@ class ConcurrencyConfig:
             raise ValueError("max_queued must be >= 0")
         if type(self.max_intake) is not int or self.max_intake < self.max_in_flight:
             raise ValueError("max_intake must be an integer at least max_in_flight")
+        if (self.max_tokens_in_flight is not None
+                and (type(self.max_tokens_in_flight) is not int or self.max_tokens_in_flight < 1)):
+            raise ValueError("max_tokens_in_flight must be a positive integer or None")
         if not math.isfinite(self.max_queue_wait_s) or self.max_queue_wait_s <= 0:
             raise ValueError("max_queue_wait_s must be > 0")
         if not math.isfinite(self.retry_after_s) or self.retry_after_s < 0:
@@ -115,7 +119,7 @@ class ConcurrencyConfig:
     def from_dict(cls, d: dict[str, Any]) -> "ConcurrencyConfig":
         """Read admission limits from a mapping. Reject fractional capacity values.
 
-        Flow: Mapping received → Read capacities and intake limit → Convert durations → Create configuration → Run field checks → Return configuration
+        Flow: Mapping received → Read capacities and optional token limit → Convert durations → Check configuration → Return limits
         """
         return cls(
             max_in_flight=d.get("max_in_flight", 8),
@@ -123,6 +127,7 @@ class ConcurrencyConfig:
             max_queue_wait_s=float(d.get("max_queue_wait_s", 30.0)),
             retry_after_s=float(d.get("retry_after_s", 1.0)),
             max_intake=d.get("max_intake", 16),
+            max_tokens_in_flight=d.get("max_tokens_in_flight"),
         )
 
 
@@ -178,10 +183,24 @@ class _Stats:
         return {"count": self.wait_count, "mean_ms": mean_ms, "max_ms": self.wait_max_ms}
 
 
-class AdmissionController:
-    """Control admission within one asynchronous event loop.
+@dataclass(frozen=True)
+class _AsyncWaiter:
+    """Keep one queued future and its token cost together.
 
-    Flow: Initialize event loop and intake state → Bound request intake → Caller enters slot → Admit or queue → Release or transfer slot
+    Flow: Request cannot fit → Store future, deadline, arrival, and cost → Queue orders waiter →
+    Dispatch or withdrawal returns ownership
+    """
+
+    future: asyncio.Future
+    deadline: float
+    enqueued_at: float
+    token_cost: int
+
+
+class AdmissionController:
+    """Control intake, request slots, and token reservations in one event loop.
+
+    Flow: Initialize capacities → Bound intake → Admit request and token cost together → Release or transfer both capacities
     If caller cancels while waiting: Remove waiter → Return transferred capacity when necessary
     """
 
@@ -193,8 +212,8 @@ class AdmissionController:
     ) -> None:
         """Create bounded admission state for the selected event loop.
 
-        Flow: Configuration and clock received → Create lock → Set active count → Create priority
-        queue and arrival counter → Initialize statistics
+        Flow: Configuration and clock received → Create lock → Set intake and reservation counters →
+        Create priority queue → Initialize statistics
         """
         self.config = config or ConcurrencyConfig()
         self._clock = clock
@@ -202,7 +221,9 @@ class AdmissionController:
         self._intake_in_flight = 0
         self._intake_rejected = 0
         self._in_flight = 0
-        self._waiters: list = []  # Store priority, arrival order, deadline, signal, and arrival time.
+        self._reserved_tokens_in_flight = 0
+        self._peak_reserved_tokens = 0
+        self._waiters: list[tuple[int, int, _AsyncWaiter]] = []
         self._seq = itertools.count()
         self._stats = _Stats()
 
@@ -233,31 +254,34 @@ class AdmissionController:
             raise RuntimeError("intake permit released without ownership")
         self._intake_in_flight -= 1
 
-    def slot(self, priority: int = 1, timeout_s: float | None = None):
-        """Return an asynchronous slot context for one engine call.
+    def slot(self, priority: int = 1, timeout_s: float | None = None, *,
+             token_cost: int | None = None):
+        """Return an asynchronous admission context without acquiring capacity.
 
-        Flow: Priority and wait budget received → Create _AsyncSlot → Return context without
-        acquiring capacity
+        Flow: Priority, wait limit, and token cost received → Create _AsyncSlot → Return context
         """
-        return _AsyncSlot(self, priority, timeout_s)
+        return _AsyncSlot(self, priority, timeout_s, token_cost)
 
-    async def _admit(self, priority: int, timeout_s: float | None) -> float:
-        """Acquire a slot or wait in the bounded priority queue.
+    async def _admit(self, priority: int, timeout_s: float | None,
+                     *, token_cost: int | None = None) -> float:
+        """Acquire request and token capacity or wait in the bounded priority queue.
 
-        Flow: Check wait budget → Acquire lock → Admit immediately or check queue capacity → Queue
-        future → Wait for transfer → Return wait duration
+        Flow: Check token cost and wait budget → Acquire lock → Prune stale waiters → Admit or queue →
+        Wait for transfer → Return wait duration
         If budget has expired: Count timeout → Raise QueueTimeout
         If queue is full: Count rejection → Raise AdmissionRejected
         If wait expires or caller cancels: Withdraw waiter through protected cleanup → Raise
         applicable error
         """
         wait_s = _wait_budget(self.config, priority, timeout_s)
+        cost = self._check_token_cost(token_cost)
         async with self._lock:
             if wait_s <= 0:
                 self._stats.timed_out += 1
                 raise QueueTimeout("deadline passed before admission")
-            if self._in_flight < self.config.max_in_flight and not self._waiters:
-                self._in_flight += 1
+            self._prune_waiters_locked(self._clock())
+            if not self._waiters and self._fits_locked(cost):
+                self._reserve_locked(cost)
                 self._stats.admitted += 1
                 self._stats.record_wait(0.0)
                 return 0.0
@@ -270,29 +294,30 @@ class AdmissionController:
             loop = asyncio.get_running_loop()
             fut: asyncio.Future = loop.create_future()
             enqueued_at = self._clock()
-            deadline = enqueued_at + wait_s
-            heapq.heappush(self._waiters, (priority, next(self._seq), deadline, fut, enqueued_at))
+            waiter = _AsyncWaiter(fut, enqueued_at + wait_s, enqueued_at, cost)
+            heapq.heappush(self._waiters, (priority, next(self._seq), waiter))
             depth = len(self._waiters)
             if depth > self._stats.max_queue_depth:
                 self._stats.max_queue_depth = depth
+            self._dispatch_waiters_locked(self._clock())
         try:
             return await asyncio.wait_for(asyncio.shield(fut), wait_s)
         except TimeoutError:
-            await finish_cleanup(self._withdraw(fut, "timeout"))
+            await finish_cleanup(self._withdraw(waiter, "timeout"))
             raise QueueTimeout(f"waited {wait_s:.1f}s for a GPU slot") from None
         except asyncio.CancelledError:
-            await finish_cleanup(self._withdraw(fut, "cancelled"))
+            await finish_cleanup(self._withdraw(waiter, "cancelled"))
             raise
 
-    async def _withdraw(self, fut: asyncio.Future, outcome: str) -> None:
+    async def _withdraw(self, waiter: _AsyncWaiter, outcome: str) -> None:
         """Remove a failed waiter under the lock. Return a slot transferred before cancellation.
 
-        Flow: Failed future received → Acquire lock → Remove queue entry → Check transferred
-        ownership → Cancel pending future → Count outcome
-        If ownership transferred: _release_locked() → Return capacity to the controller
+        Flow: Failed waiter received → Acquire lock → Remove its queue entry → Check transferred
+        ownership → Return stored cost or dispatch successors → Count outcome
         """
         async with self._lock:
-            self._waiters = [item for item in self._waiters if item[3] is not fut]
+            fut = waiter.future
+            self._waiters = [item for item in self._waiters if item[2] is not waiter]
             heapq.heapify(self._waiters)
             transferred = fut.done() and not fut.cancelled() and fut.exception() is None
             if not fut.done():
@@ -302,45 +327,126 @@ class AdmissionController:
             elif not (fut.done() and not fut.cancelled() and fut.exception() is not None):
                 self._stats.timed_out += 1
             if transferred:
-                self._release_locked()
+                self._release_locked(waiter.token_cost)
+            else:
+                self._dispatch_waiters_locked(self._clock())
 
-    async def _release(self) -> None:
-        """Release one slot. Assign it to the next valid waiter.
+    def _check_token_cost(self, token_cost: int | None) -> int:
+        """Check one request cost against the configured token policy.
 
-        Flow: Release requested → Acquire admission lock → Call _release_locked() → Leave lock
+        Flow: Cost and policy received → Check weighted configuration → Check strict positive cost →
+        Return cost or raise ValueError
         """
-        async with self._lock:
-            self._release_locked()
+        limit = self.config.max_tokens_in_flight
+        if limit is None:
+            if token_cost is not None:
+                raise ValueError("token_cost requires max_tokens_in_flight")
+            return 0
+        if type(token_cost) is not int or token_cost < 1:
+            raise ValueError("token_cost must be a positive integer")
+        if token_cost > limit:
+            raise ValueError("token_cost exceeds max_tokens_in_flight")
+        return token_cost
 
-    def _release_locked(self) -> None:
-        """Transfer one slot to a live waiter. The caller must hold the admission lock.
+    def _fits_locked(self, token_cost: int) -> bool:
+        """Check both capacities while the admission lock is held.
 
-        Flow: Caller holds lock → Check active ownership → Decrease active count → Skip completed or
-        expired waiters → Assign next live waiter → Signal wait duration
-        If no active slot exists: Ownership check → Raise RuntimeError
-        If no live waiter remains: Queue scan → Keep returned capacity free
+        Flow: Lock held → Check active request count → Check remaining token budget → Return result
         """
-        if self._in_flight <= 0:
-            raise RuntimeError("slot released without admission")
-        self._in_flight -= 1
-        now = self._clock()
-        while self._waiters:
-            _, _, deadline, fut, enqueued_at = heapq.heappop(self._waiters)
-            if fut.done():
+        return (self._in_flight < self.config.max_in_flight
+                and self._reserved_tokens_in_flight + token_cost
+                <= (self.config.max_tokens_in_flight or 0))
+
+    def _reserve_locked(self, token_cost: int) -> None:
+        """Assign one request slot and its token cost under the lock.
+
+        Flow: Lock held → Increment active requests → Add token cost → Update peak → Return ownership
+        """
+        self._in_flight += 1
+        self._reserved_tokens_in_flight += token_cost
+        self._peak_reserved_tokens = max(self._peak_reserved_tokens, self._reserved_tokens_in_flight)
+
+    def _prune_waiters_locked(self, now: float) -> None:
+        """Remove completed and expired waiters while the lock is held.
+
+        Flow: Lock held → Scan waiters → Keep live entries → Signal expired entries → Rebuild heap
+        """
+        live = []
+        for priority, sequence, waiter in self._waiters:
+            if waiter.future.done():
                 continue
-            if deadline <= now:
-                fut.set_exception(QueueTimeout("deadline passed before dispatch"))
+            if waiter.deadline <= now:
+                waiter.future.set_exception(QueueTimeout("deadline passed before dispatch"))
                 self._stats.timed_out += 1
                 continue
-            wait_ms = max(0.0, now - enqueued_at) * 1000.0
-            self._in_flight += 1
+            live.append((priority, sequence, waiter))
+        if len(live) != len(self._waiters):
+            self._waiters = live
+            heapq.heapify(self._waiters)
+
+    def _dispatch_waiters_locked(self, now: float) -> None:
+        """Transfer both capacities to each eligible waiter under the lock.
+
+        Flow: Lock held → Prune stale entries → Check ordered head → Reserve both capacities →
+        Signal transfer → Repeat while capacity permits
+        If the head cannot fit: Keep its order → Stop dispatch
+        """
+        self._prune_waiters_locked(now)
+        while self._waiters:
+            _, _, waiter = self._waiters[0]
+            if not self._fits_locked(waiter.token_cost):
+                return
+            heapq.heappop(self._waiters)
+            wait_ms = max(0.0, now - waiter.enqueued_at) * 1000.0
+            self._reserve_locked(waiter.token_cost)
             self._stats.admitted += 1
             self._stats.record_wait(wait_ms)
-            fut.set_result(wait_ms)
-            return
+            waiter.future.set_result(wait_ms)
+
+    async def _release(self, token_cost: int | None = None) -> None:
+        """Release one owned request and its exact token cost.
+
+        Flow: Original cost received → Check weighted release input → Acquire lock → Decrease both
+        capacities → Dispatch eligible waiters
+        """
+        if self.config.max_tokens_in_flight is not None:
+            if type(token_cost) is not int or token_cost < 1:
+                raise RuntimeError("weighted release requires its original token cost")
+        elif token_cost not in (None, 0):
+            raise RuntimeError("count-only release cannot return token capacity")
+        async with self._lock:
+            self._release_locked(token_cost or 0)
+
+    def _release_locked(self, token_cost: int) -> None:
+        """Return request and token capacity. The caller must hold the admission lock.
+
+        Flow: Caller holds lock → Check ownership → Decrease request and token counts → Dispatch
+        eligible waiters
+        If no active slot exists: Ownership check → Raise RuntimeError
+        If token ownership is invalid: Capacity check → Raise RuntimeError
+        """
+        if self._in_flight <= 0:
+            raise RuntimeError("request capacity released without admission")
+        if token_cost < 0 or token_cost > self._reserved_tokens_in_flight:
+            raise RuntimeError("invalid token capacity release")
+        self._in_flight -= 1
+        self._reserved_tokens_in_flight -= token_cost
+        self._dispatch_waiters_locked(self._clock())
+
+    def _token_head_blocked(self) -> bool:
+        """Report when the ordered head waits only for token capacity.
+
+        Flow: Read ordered head and capacity → Compare request and token limits → Return blocked state
+        """
+        if not self._waiters or self._in_flight >= self.config.max_in_flight:
+            return False
+        head = self._waiters[0][2]
+        return (self.config.max_tokens_in_flight is not None
+                and self._reserved_tokens_in_flight + head.token_cost
+                > self.config.max_tokens_in_flight)
 
     def snapshot(self) -> dict[str, Any]:
-        """Return capacity counts and admission statistics.
+        """Return intake, request, token, and admission statistics.
 
         Flow: Controller state read → Read capacity and outcome counters → Build wait summary →
         Return state mapping
@@ -351,6 +457,10 @@ class AdmissionController:
             "max_intake": self.config.max_intake,
             "in_flight": self._in_flight,
             "queued": len(self._waiters),
+            "reserved_tokens_in_flight": self._reserved_tokens_in_flight,
+            "max_tokens_in_flight": self.config.max_tokens_in_flight,
+            "peak_reserved_tokens": self._peak_reserved_tokens,
+            "token_head_blocked": self._token_head_blocked(),
             "admitted_total": self._stats.admitted,
             "rejected_total": self._stats.rejected,
             "timed_out_total": self._stats.timed_out,
@@ -364,38 +474,55 @@ class AdmissionController:
 
 
 class _AsyncSlot:
-    """Acquire and release a slot through an asynchronous context.
+    """Own request and token capacity through an asynchronous context.
 
     Flow: Store admission inputs → __aenter__ acquires slot → Caller uses slot → __aexit__
     completes protected release
     """
-    def __init__(self, ctrl: AdmissionController, priority: int, timeout_s: float | None):
-        """Store admission inputs for one slot context.
+    def __init__(self, ctrl: AdmissionController, priority: int, timeout_s: float | None,
+                 token_cost: int | None):
+        """Store one request's admission inputs.
 
-        Flow: Controller and request limits received → Store controller, priority, and budget → Set
-        initial wait duration
+        Flow: Controller, priority, wait limit, and cost received → Store admission inputs → Mark
+        context unowned
         """
         self._ctrl = ctrl
         self._priority = priority
         self._timeout_s = timeout_s
+        self._token_cost = token_cost
+        self._entered = False
+        self._owns_capacity = False
         self.queue_wait_ms: float = 0.0
 
     async def __aenter__(self) -> "_AsyncSlot":
         """Acquire a slot and store its measured queue wait.
 
-        Flow: Context entered → Await controller admission → Store measured wait → Return owned
-        context
+        Flow: Context entered → Reject reuse → Mark entry pending → Await admission → Store
+        ownership → Return context
         """
-        self.queue_wait_ms = await self._ctrl._admit(self._priority, self._timeout_s)
+        if self._entered:
+            raise RuntimeError("slot context cannot be entered more than once")
+        self._entered = True
+        try:
+            self.queue_wait_ms = await self._ctrl._admit(
+                self._priority, self._timeout_s, token_cost=self._token_cost,
+            )
+        except BaseException:
+            self._entered = False
+            raise
+        self._owns_capacity = True
         return self
 
     async def __aexit__(self, *args: Any) -> None:
         """Release the slot. Complete the release if the task receives another cancellation.
 
-        Flow: Context exits → Start slot release → Await protected cleanup → Restore new
-        cancellation after release
+        Flow: Context exits → Check ownership → Clear ownership → Await protected release → Restore
+        new cancellation after release
         """
-        await finish_cleanup(self._ctrl._release(), propagate=True)
+        if not self._owns_capacity:
+            raise RuntimeError("slot does not own capacity")
+        self._owns_capacity = False
+        await finish_cleanup(self._ctrl._release(self._token_cost), propagate=True)
 
 
 class _SyncWaiter:
@@ -433,6 +560,8 @@ class SyncAdmissionController:
         Flow: Configuration and clock received → Create condition lock → Set active count → Create
         priority queue and arrival counter → Initialize statistics
         """
+        if config is not None and config.max_tokens_in_flight is not None:
+            raise ValueError("synchronous admission does not support token limits")
         self.config = config or ConcurrencyConfig()
         self._clock = clock
         self._cond = threading.Condition()

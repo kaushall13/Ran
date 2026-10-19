@@ -12,6 +12,7 @@ admission:
   max_in_flight: 2
   max_queued: 8
   max_intake: 16
+  max_tokens_in_flight: 6144
   max_queue_wait_s: 2.0
   retry_after_s: 1.0
 timeouts:
@@ -23,5 +24,6 @@ request:
   max_output_tokens: 512
   max_body_bytes: 262144
   max_upload_s: 5.0
+  tokenization_timeout_s: 2.0
 telemetry:
   path: "results/service/requests.jsonl"

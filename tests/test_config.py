@@ -46,6 +46,34 @@ def test_request_intake_limits_are_loaded_and_checked():
         validate_service_config(cfg)
 
 
+def test_tokenization_timeout_and_default_token_budget():
+    """Load the count timeout and resolve the omitted service budget from model capacity.
+
+    Flow: Service configuration loaded → Token deadline and explicit budget checked → Budget omitted → Capacity-derived budget checked → Invalid deadline rejected
+    """
+    cfg = load_service_config("configs/service.yaml")
+    assert cfg.tokenization_timeout_s == 2.0
+    assert cfg.admission.max_tokens_in_flight == 6144
+    cfg.admission.max_tokens_in_flight = None
+    cfg = validate_service_config(cfg)
+    assert cfg.admission.max_tokens_in_flight == cfg.admission.max_in_flight * cfg.model["max_model_len"]
+    cfg.tokenization_timeout_s = float("inf")
+    with pytest.raises(ValueError, match="tokenization_timeout_s"):
+        validate_service_config(cfg)
+
+
+def test_sglang_prompt_limit_matches_backend_input_limit():
+    """Load the prompt limit that protects SGLang from its internal input cap.
+
+    Flow: SGLang service settings loaded → Prompt limit checked → Invalid limit rejected
+    """
+    cfg = load_service_config("configs/service.sglang.yaml")
+    assert cfg.model["max_prompt_tokens"] == 4089
+    cfg.model["max_prompt_tokens"] = cfg.model["max_model_len"] + 1
+    with pytest.raises(ValueError, match="max_prompt_tokens"):
+        validate_service_config(cfg)
+
+
 def test_request_copies_caller_dictionaries():
     """Keep nested caller changes outside the request input data.
 

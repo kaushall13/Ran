@@ -9,8 +9,9 @@ Build intake and admission limits → Check configuration → Return ServiceConf
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+import math
 from typing import Any
 from urllib.parse import urlparse
 
@@ -32,7 +33,7 @@ def _initial_admission() -> ConcurrencyConfig:
 
 @dataclass
 class ServiceConfig:
-    """Store service addresses, intake limits, admission limits, and model settings.
+    """Store service addresses, intake limits, token-count limits, admission limits, and model settings.
 
     Flow: Caller supplies service and model settings → Store settings and defaults → Caller
     checks configuration → Settings select one backend
@@ -51,6 +52,7 @@ class ServiceConfig:
     max_upload_s: float = 5.0
     telemetry_path: Path = ROOT / "results/service/requests.jsonl"
     cleanup_timeout_s: float = 5.0
+    tokenization_timeout_s: float = 2.0
 
     @classmethod
     def from_runtime(cls, model: dict[str, Any]) -> "ServiceConfig":
@@ -70,8 +72,6 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
     Flow: Configuration received → Check runtime and addresses → Check request and body limits → Check model capacity → Check admission and timeout policies → Return configuration
     If a setting fails: Setting check → Raise ValueError
     """
-    import math
-
     if cfg.runtime not in ("vllm", "sglang") or cfg.model.get("runtime", cfg.runtime) != cfg.runtime:
         raise ValueError("runtime must select one matching backend")
     if type(cfg.workers) is not int or cfg.workers != 1:
@@ -91,10 +91,18 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
         raise ValueError("max_body_bytes must be a positive integer")
     if type(cfg.max_upload_s) not in (int, float) or not math.isfinite(cfg.max_upload_s) or cfg.max_upload_s <= 0:
         raise ValueError("max_upload_s must be finite and positive")
-    if not math.isfinite(cfg.cleanup_timeout_s) or cfg.cleanup_timeout_s <= 0:
+    if type(cfg.cleanup_timeout_s) not in (int, float) or not math.isfinite(cfg.cleanup_timeout_s) or cfg.cleanup_timeout_s <= 0:
         raise ValueError("cleanup_timeout_s must be finite and positive")
+    if (type(cfg.tokenization_timeout_s) not in (int, float)
+            or not math.isfinite(cfg.tokenization_timeout_s) or cfg.tokenization_timeout_s <= 0):
+        raise ValueError("tokenization_timeout_s must be finite and positive")
     from runtimes.settings import check_engine_settings
     check_engine_settings(dict(cfg.model))
+    if cfg.admission.max_tokens_in_flight is None:
+        cfg = replace(cfg, admission=replace(
+            cfg.admission,
+            max_tokens_in_flight=cfg.admission.max_in_flight * cfg.model["max_model_len"],
+        ))
     if cfg.admission.max_in_flight > cfg.model.get("max_num_seqs", 2):
         raise ValueError("admission capacity must not exceed configured engine capacity")
     if cfg.max_output_tokens > cfg.model.get("max_model_len", 4096):
@@ -135,4 +143,5 @@ def load_service_config(path: str | Path) -> ServiceConfig:
         max_upload_s=request.get("max_upload_s", 5.0),
         telemetry_path=ROOT / data.get("telemetry", {}).get("path", "results/service/requests.jsonl"),
         cleanup_timeout_s=data.get("timeouts", {}).get("cleanup_timeout_s", 5.0),
+        tokenization_timeout_s=request.get("tokenization_timeout_s", 2.0),
     ))

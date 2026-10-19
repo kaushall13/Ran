@@ -165,6 +165,7 @@ class BenchmarkClient:
                             case_id=case["case_id"], endpoint=self.cfg["endpoint"],
                             runtime=self.service.runtime, model=self.service.model["logical_name"],
                             served_model_name=self.service.model["served_model_name"], warmup=warmup,
+                            requested_output_tokens=case["max_tokens"],
                             scheduled_monotonic_s=scheduled, sent_monotonic_s=sent,
                             late_send_ms=max(0.0, sent - scheduled) * 1000)
         self.records.append(row)
@@ -349,7 +350,11 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
                 "environment": await asyncio.to_thread(capture_environment, str(engine_python)),
                 "model": capture_model_revision(ROOT / client.service.model["model_path"]),
                 "settings": {"service": asdict(client.service.admission), "engine": client.service.model,
-                             "timeouts": asdict(client.service.timeouts)},
+                             "timeouts": asdict(client.service.timeouts),
+                             "request": {"max_output_tokens": client.service.max_output_tokens,
+                                         "max_body_bytes": client.service.max_body_bytes,
+                                         "max_upload_s": client.service.max_upload_s,
+                                         "tokenization_timeout_s": client.service.tokenization_timeout_s}},
                 "measurement": {"first_output_ms": "client send to first nonempty text event",
                                 "total_ms": "client send to terminal response; finished timestamp includes cleanup",
                                 "chunk_gaps_ms": "nonempty text event gaps; not exact token gaps"}}
@@ -470,6 +475,11 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
                 row.body_bytes = server_row.get("body_bytes")
                 row.upload_ms = server_row.get("upload_ms")
                 row.abort_confirmed = server_row.get("abort_confirmed")
+                for name in ("tokenization_ms", "admission_prompt_tokens", "admission_count_method",
+                             "token_cost", "reserved_tokens"):
+                    setattr(row, name, server_row.get(name))
+                if server_row.get("requested_output_tokens") is not None:
+                    row.requested_output_tokens = server_row["requested_output_tokens"]
     for row in rows:
         row.run_id = identity
         row.endpoint = cfg["endpoint"]

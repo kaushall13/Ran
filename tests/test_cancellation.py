@@ -235,21 +235,21 @@ def test_reconciliation_cancellation_does_not_release_a_slot_twice(tmp_path):
         from inference.request import InferenceRequest
         engine = FakeEngine()
         state = create_app(settings(tmp_path), client=engine).state.service
-        slot = state.controller.slot()
+        slot = state.controller.slot(token_cost=1)
         await slot.__aenter__()
         handle = RequestHandle(InferenceRequest(prompt="x"), engine, sent=True)
         state.pending[handle.request.request_id] = SimpleNamespace(slot=slot, handle=handle)
         entered, resume = asyncio.Event(), asyncio.Event()
         release = state.controller._release
 
-        async def blocked_release():
+        async def blocked_release(token_cost=None):
             """Pause slot release at a controlled cancellation boundary.
 
             Flow: Release starts → Signal test → Wait for permission → Release original slot
             """
             entered.set()
             await resume.wait()
-            await release()
+            await release(token_cost)
 
         state.controller._release = blocked_release
         task = asyncio.create_task(state.ready())

@@ -14,8 +14,11 @@ import sys
 import httpx
 import pytest
 
-from benchmark.idea_suite import compare_suites, incomplete_upload, load_suite, run_suite, summarize_rows
+from benchmark.idea_suite import compare_suites, incomplete_upload, load_suite, run_suite, summarize_rows, summarize_run
+from benchmark.metrics import summarize
+from benchmark.runner import BenchmarkClient, load_experiment_config, run_experiment
 from benchmark.workloads import build_cases
+from inference.config import load_service_config
 
 
 class CompleteStream(httpx.AsyncByteStream):
@@ -256,3 +259,120 @@ def test_upload_probe_reads_early_response_without_finishing_body():
         assert received[0][1] == b'5\r\n{"pro\r\n'
 
     asyncio.run(run())
+
+
+def test_token_metrics_keep_failed_counts_and_missing_usage_separate():
+    """Summarize count timing without filling missing actual usage from admission counts.
+
+    Flow: Supply completed, failed, and warmup records → Summarize counts → Check timing, coverage, and parity
+    """
+    rows = [
+        {"case_id": "a", "outcome": "completed", "prompt_tokens": 3, "admission_prompt_tokens": 3,
+         "requested_output_tokens": 8, "token_cost": 11, "reserved_tokens": 11, "tokenization_ms": 2},
+        {"case_id": "b", "outcome": "completed", "prompt_tokens": 4, "admission_prompt_tokens": 5,
+         "requested_output_tokens": 8, "token_cost": 13, "reserved_tokens": 13, "tokenization_ms": 4},
+        {"case_id": "c", "outcome": "completed", "admission_prompt_tokens": 0,
+         "requested_output_tokens": 8, "token_cost": 8, "reserved_tokens": 8},
+        {"case_id": "d", "outcome": "queue_full", "admission_prompt_tokens": 9,
+         "requested_output_tokens": 8, "token_cost": 17, "tokenization_ms": 100},
+        {"case_id": "e", "outcome": "tokenization_timeout", "requested_output_tokens": 8, "tokenization_ms": 200},
+        {"case_id": "warm", "outcome": "completed", "warmup": True, "tokenization_ms": 1000},
+    ]
+    metrics = summarize_rows(rows)
+    assert metrics["tokenization_ms"]["n"] == 3
+    assert [metrics["tokenization_ms"][f"p{q}"] for q in (10, 50, 90)] == [2, 4, 100]
+    assert metrics["failed_tokenization_ms"]["n"] == 1
+    assert metrics["failed_tokenization_ms"]["mean"] == 200
+    assert metrics["tokenization_coverage"] == {
+        "attempted": 5, "counted": 4, "failed": 1, "not_attempted": 0,
+    }
+    assert metrics["admission"]["admission_prompt_tokens"]["known_requests"] == 4
+    assert metrics["admission"]["admission_prompt_tokens"]["measured_requests"] == 5
+    assert metrics["admission"]["reserved_tokens"]["sum"] == 32
+    assert metrics["prompt_tokens"]["sum"] == 7
+    assert metrics["prompt_tokens"]["known_requests"] == 2
+    assert metrics["admission_parity"] == {"completed_requests": 3, "known_pairs": 2, "missing_pairs": 1, "mismatches": 1}
+    assert summarize(rows)["tokenization_ms"]["n"] == 3
+
+
+def test_token_fields_join_and_old_record_fallback(controlled, tmp_path, monkeypatch):
+    """Join service token measurements while preserving client output limits and timing boundaries.
+
+    Flow: Return controlled output → Save new and old service records → Run benchmark → Check joins, manifest, and parity
+    """
+    service = load_service_config("configs/service.yaml")
+    service.telemetry_path = tmp_path / "service.jsonl"
+    monkeypatch.setattr("benchmark.runner.load_service_config", lambda path: service)
+    cases = [{"case_id": "new", "prompt": "new", "max_tokens": 8},
+             {"case_id": "old", "prompt": "old", "max_tokens": 16}]
+
+    async def respond(request):
+        """Write controlled service measurements for the request identity.
+
+        Flow: Read generation input → Select service schema fields → Append matching record → Return actual usage
+        """
+        if request.url.path != "/generate":
+            return httpx.Response(404)
+        payload = json.loads(request.content)
+        row = {"run_id": request.headers["X-Benchmark-Run-Id"],
+               "client_request_id": request.headers["X-Benchmark-Request-Id"], "queue_wait_ms": 7,
+               "upstream_ms": 8, "body_bytes": 100, "upload_ms": 0.2,
+               "first_output_ms": 10000, "total_ms": 20000}
+        if payload["prompt"] == "new":
+            row.update(tokenization_ms=1.25, admission_prompt_tokens=4, admission_count_method="vllm_native_tokenize",
+                       requested_output_tokens=8, token_cost=12, reserved_tokens=12)
+        with service.telemetry_path.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+        return httpx.Response(200, stream=CompleteStream())
+
+    directory = asyncio.run(run_experiment({"output_dir": str(tmp_path), "duration_s": 1,
+        "max_requests": 2, "warmup_requests": 0, "workload": {"cases": cases}}, transport=httpx.MockTransport(respond)))
+    rows = [json.loads(line) for line in (directory / "requests.jsonl").read_text().splitlines()]
+    new, old = rows
+    assert new["tokenization_ms"] == 1.25 and new["admission_prompt_tokens"] == 4
+    assert new["admission_count_method"] == "vllm_native_tokenize"
+    assert new["token_cost"] == new["reserved_tokens"] == 12
+    assert new["prompt_tokens"] == 3 and new["requested_output_tokens"] == 8
+    assert old["requested_output_tokens"] == 16 and old["admission_prompt_tokens"] is None
+    assert old["tokenization_ms"] is None and old["reserved_tokens"] is None
+    assert all(row["queue_wait_ms"] == 7 and 0 <= row["first_output_ms"] < 1000 and row["total_ms"] < 1000 for row in rows)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["settings"]["request"]["tokenization_timeout_s"] == service.tokenization_timeout_s
+    assert manifest["settings"]["service"]["max_tokens_in_flight"] == service.admission.max_tokens_in_flight
+    summary = summarize_run(directory, build_cases({"cases": cases}, 1))
+    assert summary["admission_parity"]["known_pairs"] == 1
+    assert summary["admission_parity"]["missing_pairs"] == 1
+    assert summary["admission_parity"]["mismatch_cases"] == [{"case_id": "new", "admission_prompt_tokens": 4, "prompt_tokens": 3}]
+
+
+def test_direct_benchmark_keeps_output_limit_without_counting():
+    """Preserve direct-engine dispatch without adding a native count call.
+
+    Flow: Open direct client → Dispatch one case → Inspect requested paths and output limit → Close transports
+    """
+    paths = []
+
+    async def respond(request):
+        """Return generation output and record each transport path.
+
+        Flow: Request received → Save path → Return complete stream
+        """
+        paths.append(request.url.path)
+        return httpx.Response(200, stream=CompleteStream())
+
+    async def run():
+        """Send one bounded direct-engine request.
+
+        Flow: Create client → Open transports → Send case → Return record → Close transports
+        """
+        client = BenchmarkClient(load_experiment_config({"endpoint": "engine"}), "direct", httpx.MockTransport(respond))
+        try:
+            await client.open()
+            return await client.send({"case_id": "direct", "prompt": "Count", "max_tokens": 8, "priority": 1}, 0)
+        finally:
+            await client.close()
+
+    row = asyncio.run(run())
+    assert row.outcome == "completed" and row.requested_output_tokens == 8
+    assert row.admission_prompt_tokens is None and row.tokenization_ms is None
+    assert paths == ["/v1/completions"]
