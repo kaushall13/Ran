@@ -27,6 +27,25 @@ def test_service_settings_and_engine_command():
         validate_service_config(cfg)
 
 
+def test_request_intake_limits_are_loaded_and_checked():
+    """Load intake limits and reject invalid byte and time values.
+
+    Flow: Service settings loaded → Check configured limits → Set an invalid byte limit → Check rejection → Set a nonfinite upload limit → Check rejection
+    """
+
+    cfg = load_service_config("configs/service.yaml")
+    assert cfg.max_body_bytes == 262144
+    assert cfg.max_upload_s == 5.0
+    assert cfg.admission.max_intake == 16
+    cfg.max_body_bytes = 0
+    with pytest.raises(ValueError, match="max_body_bytes"):
+        validate_service_config(cfg)
+    cfg.max_body_bytes = 262144
+    cfg.max_upload_s = float("inf")
+    with pytest.raises(ValueError, match="max_upload_s"):
+        validate_service_config(cfg)
+
+
 def test_request_copies_caller_dictionaries():
     """Keep nested caller changes outside the request input data.
 

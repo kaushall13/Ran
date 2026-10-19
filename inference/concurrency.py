@@ -1,4 +1,4 @@
-"""Limit active engine calls and queued waiters.
+"""Limit active engine calls, queued waiters, and request intake.
 
 Equal-priority waiters keep arrival order.
 The asynchronous controller uses tasks and futures.
@@ -6,8 +6,8 @@ The synchronous controller uses threads and a condition.
 The service holds a slot until engine work or confirmed cleanup finishes.
 GPU means graphics processing unit.
 
-Flow: Caller requests slot → Check priority and wait budget → Admit or queue within limits →
-Assign slot → Caller completes work or cleanup → Release or transfer slot
+Flow: Request arrives → Check intake capacity → Read and validate body → Check priority and wait budget →
+Admit or queue → Caller completes work or cleanup → Release intake and engine capacity
 If admission fails: Reject, expire, or cancel waiter → Remove waiter → Report outcome
 """
 from __future__ import annotations
@@ -82,7 +82,7 @@ class QueueTimeout(Exception):
 
 @dataclass
 class ConcurrencyConfig:
-    """Store the admission limits for one backend.
+    """Store intake and admission limits for one backend.
 
     Flow: Limits supplied or defaulted → Store fields → __post_init__ checks values →
     Configuration available
@@ -92,18 +92,20 @@ class ConcurrencyConfig:
     max_queued: int = 64
     max_queue_wait_s: float = 30.0
     retry_after_s: float = 1.0
+    max_intake: int = 16
 
     def __post_init__(self) -> None:
         """Reject invalid capacity values and nonfinite wait limits.
 
-        Flow: Limits received → Check integer capacities → Check finite wait limit → Check retry
-        delay → Accept limits
+        Flow: Limits received → Check integer capacities → Check intake against active limit → Check finite wait limit → Check retry delay → Accept limits
         If a limit fails: Limit check → Raise ValueError
         """
         if type(self.max_in_flight) is not int or self.max_in_flight < 1:
             raise ValueError("max_in_flight must be >= 1")
         if type(self.max_queued) is not int or self.max_queued < 0:
             raise ValueError("max_queued must be >= 0")
+        if type(self.max_intake) is not int or self.max_intake < self.max_in_flight:
+            raise ValueError("max_intake must be an integer at least max_in_flight")
         if not math.isfinite(self.max_queue_wait_s) or self.max_queue_wait_s <= 0:
             raise ValueError("max_queue_wait_s must be > 0")
         if not math.isfinite(self.retry_after_s) or self.retry_after_s < 0:
@@ -113,14 +115,14 @@ class ConcurrencyConfig:
     def from_dict(cls, d: dict[str, Any]) -> "ConcurrencyConfig":
         """Read admission limits from a mapping. Reject fractional capacity values.
 
-        Flow: Mapping received → Read capacities → Convert durations → Create configuration → Run
-        field checks → Return configuration
+        Flow: Mapping received → Read capacities and intake limit → Convert durations → Create configuration → Run field checks → Return configuration
         """
         return cls(
             max_in_flight=d.get("max_in_flight", 8),
             max_queued=d.get("max_queued", 64),
             max_queue_wait_s=float(d.get("max_queue_wait_s", 30.0)),
             retry_after_s=float(d.get("retry_after_s", 1.0)),
+            max_intake=d.get("max_intake", 16),
         )
 
 
@@ -179,8 +181,7 @@ class _Stats:
 class AdmissionController:
     """Control admission within one asynchronous event loop.
 
-    Flow: Initialize event loop state → Caller enters slot → Admit or queue → Caller holds slot
-    → Release or transfer slot
+    Flow: Initialize event loop and intake state → Bound request intake → Caller enters slot → Admit or queue → Release or transfer slot
     If caller cancels while waiting: Remove waiter → Return transferred capacity when necessary
     """
 
@@ -198,10 +199,39 @@ class AdmissionController:
         self.config = config or ConcurrencyConfig()
         self._clock = clock
         self._lock = asyncio.Lock()
+        self._intake_in_flight = 0
+        self._intake_rejected = 0
         self._in_flight = 0
         self._waiters: list = []  # Store priority, arrival order, deadline, signal, and arrival time.
         self._seq = itertools.count()
         self._stats = _Stats()
+
+    def try_intake(self) -> bool:
+        """Acquire one intake permit without waiting.
+
+        Run this method on the service event loop. It does not yield control.
+
+        Flow: Intake requested → Check current count → Increment or reject → Return result
+        """
+
+        if self._intake_in_flight >= self.config.max_intake:
+            self._intake_rejected += 1
+            return False
+        self._intake_in_flight += 1
+        return True
+
+    def release_intake(self) -> None:
+        """Release one owned intake permit.
+
+        Run this method on the service event loop. It does not yield control.
+
+        Flow: Intake owner finishes → Check ownership → Decrement intake count
+        If no intake permit exists: Raise RuntimeError
+        """
+
+        if self._intake_in_flight <= 0:
+            raise RuntimeError("intake permit released without ownership")
+        self._intake_in_flight -= 1
 
     def slot(self, priority: int = 1, timeout_s: float | None = None):
         """Return an asynchronous slot context for one engine call.
@@ -316,6 +346,9 @@ class AdmissionController:
         Return state mapping
         """
         return {
+            "intake_in_flight": self._intake_in_flight,
+            "intake_rejected_total": self._intake_rejected,
+            "max_intake": self.config.max_intake,
             "in_flight": self._in_flight,
             "queued": len(self._waiters),
             "admitted_total": self._stats.admitted,

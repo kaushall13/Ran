@@ -1,11 +1,11 @@
-"""Read checked settings for one model service.
+"""Read checked settings and request intake limits for one model service.
 
 YAML means YAML Ain't Markup Language.
 Resolve file paths from the repository root. Permit one service worker and one backend.
 Keep engine settings in the selected runtime file.
 
-Flow: Service file selected → Resolve repository paths → Read service and runtime settings →
-Build limits → Check configuration → Return ServiceConfig
+Flow: Service file selected → Resolve repository paths → Read service, request, and runtime settings →
+Build intake and admission limits → Check configuration → Return ServiceConfig
 """
 from __future__ import annotations
 
@@ -23,17 +23,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _initial_admission() -> ConcurrencyConfig:
-    """Return initial admission limits for two active calls and eight waiters.
+    """Return limits for two active calls, eight waiters, and sixteen intake requests.
 
-    Flow: Initial limits requested → Create ConcurrencyConfig for two active calls and eight
-    waiters → Check limits → Return configuration
+    Flow: Initial limits requested → Create ConcurrencyConfig → Check two active calls, eight waiters, and sixteen intake requests → Return configuration
     """
-    return ConcurrencyConfig(max_in_flight=2, max_queued=8, max_queue_wait_s=2.0)
+    return ConcurrencyConfig(max_in_flight=2, max_queued=8, max_queue_wait_s=2.0, max_intake=16)
 
 
 @dataclass
 class ServiceConfig:
-    """Store service addresses, request limits, and the selected model settings.
+    """Store service addresses, intake limits, admission limits, and model settings.
 
     Flow: Caller supplies service and model settings → Store settings and defaults → Caller
     checks configuration → Settings select one backend
@@ -48,6 +47,8 @@ class ServiceConfig:
     admission: ConcurrencyConfig = field(default_factory=_initial_admission)
     timeouts: TimeoutPolicy = field(default_factory=TimeoutPolicy)
     max_output_tokens: int = 512
+    max_body_bytes: int = 262144
+    max_upload_s: float = 5.0
     telemetry_path: Path = ROOT / "results/service/requests.jsonl"
     cleanup_timeout_s: float = 5.0
 
@@ -64,11 +65,9 @@ class ServiceConfig:
 
 
 def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
-    """Reject invalid addresses, model names, capacity settings, and worker counts.
+    """Reject invalid addresses, request limits, capacity settings, and worker counts.
 
-    Flow: Configuration received → Check runtime, worker, and addresses → Check output settings →
-    Check engine model settings and capacity → Check admission and timeout policies → Return
-    configuration
+    Flow: Configuration received → Check runtime and addresses → Check request and body limits → Check model capacity → Check admission and timeout policies → Return configuration
     If a setting fails: Setting check → Raise ValueError
     """
     import math
@@ -88,6 +87,10 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
         raise ValueError("service and backend ports must differ")
     if type(cfg.max_output_tokens) is not int or cfg.max_output_tokens < 1:
         raise ValueError("max_output_tokens must be a positive integer")
+    if type(cfg.max_body_bytes) is not int or cfg.max_body_bytes < 1:
+        raise ValueError("max_body_bytes must be a positive integer")
+    if type(cfg.max_upload_s) not in (int, float) or not math.isfinite(cfg.max_upload_s) or cfg.max_upload_s <= 0:
+        raise ValueError("max_upload_s must be finite and positive")
     if not math.isfinite(cfg.cleanup_timeout_s) or cfg.cleanup_timeout_s <= 0:
         raise ValueError("cleanup_timeout_s must be finite and positive")
     from runtimes.settings import check_engine_settings
@@ -104,9 +107,7 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
 def load_service_config(path: str | Path) -> ServiceConfig:
     """Read service and runtime files. Resolve their paths from the repository root.
 
-    Flow: Path received → Resolve service path → Read service mapping → Read runtime mapping →
-    Create admission and timeout policies → Build service settings → Check and return
-    configuration
+    Flow: Path received → Resolve service and runtime files → Read settings → Create request, admission, and timeout limits → Check and return configuration
     If file or settings fail: Read or check → Propagate error
     """
     source = Path(path)
@@ -120,13 +121,18 @@ def load_service_config(path: str | Path) -> ServiceConfig:
     model = yaml.safe_load(model_path.read_text(encoding="utf-8"))
     if not isinstance(model, dict):
         raise ValueError("runtime file must contain a mapping")
+    request = data.get("request", {})
+    if not isinstance(request, dict):
+        raise ValueError("request settings must contain a mapping")
     return validate_service_config(ServiceConfig(
         runtime=backend["runtime"], model=model, base_url=backend["base_url"],
         host=service.get("host", "127.0.0.1"), port=service.get("port", 8000),
         workers=service.get("workers", 1),
         admission=ConcurrencyConfig.from_dict(data.get("admission", {})),
         timeouts=TimeoutPolicy.from_dict(data.get("timeouts", {})),
-        max_output_tokens=data.get("request", {}).get("max_output_tokens", 512),
+        max_output_tokens=request.get("max_output_tokens", 512),
+        max_body_bytes=request.get("max_body_bytes", 262144),
+        max_upload_s=request.get("max_upload_s", 5.0),
         telemetry_path=ROOT / data.get("telemetry", {}).get("path", "results/service/requests.jsonl"),
         cleanup_timeout_s=data.get("timeouts", {}).get("cleanup_timeout_s", 5.0),
     ))

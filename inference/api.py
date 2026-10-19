@@ -1,11 +1,11 @@
-"""Serve one model through a bounded application programming interface (API).
+"""Serve one model through bounded request intake and generation control.
 
 HTTP means Hypertext Transfer Protocol. SSE means server-sent events.
-Read the request body before watching disconnects. Preserve one deadline across all request stages.
+Limit body bytes and upload time before schema parsing. Start the request deadline at arrival.
 Hold admission through stream delivery and engine cleanup. Record one final outcome per request.
 
-Flow: Read settings → Open shared client → Check request schema → Create deadline and
-session → Acquire admission → Check backend readiness → Open upstream response → Read events →
+Flow: Read settings → Open shared client → Limit and read request body → Check request schema →
+Create deadline and session → Acquire admission → Check backend readiness → Open upstream response → Read events →
 Observe output and usage → Deliver text or events → Confirm cleanup → Release or retain slot → Record final outcome
 """
 from __future__ import annotations
@@ -14,7 +14,6 @@ import argparse
 import asyncio
 import math
 import os
-import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -22,15 +21,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.exceptions import HTTPException
 
 from telemetry.metrics import record_outcome
 from .cancellation import ClientDisconnected, cancel_and_wait, run_with_deadline, watch_disconnect
 from .client import BackendError, BackendInputError, EngineClient, RequestHandle
 from .concurrency import AdmissionController, AdmissionRejected, QueueTimeout, finish_cleanup
 from .config import ServiceConfig, load_service_config, validate_service_config
+from .intake import RequestContext, RequestIntakeMiddleware
 from .request import InferenceRequest
 from .streaming import StreamError, StreamEvent, collect_text, encode_event
 from .timeout import ExecutionTimeout, check, compute_deadline, queue_budget_s
@@ -65,26 +67,17 @@ class GenRequest(BaseModel):
         return value
 
 
-def _benchmark_id(request: Request, header: str) -> str | None:
-    """Read a bounded benchmark identity from request metadata.
-
-    Flow: Header name supplied → Read header → Check hexadecimal identity → Return identity or None
-    """
-    value = request.headers.get(header, "")
-    return value if re.fullmatch(r"[a-f0-9]{32}", value) else None
-
-
 @dataclass
 class RequestSession:
     """Own request resources from arrival through the final record.
 
-    Flow: Request session created → Store disconnect watcher → Store acquired slot and handle →
-    Complete generation or cleanup → Write one final record
+    Flow: Request session created from intake context → Store disconnect watcher → Store slot and handle → Complete generation or cleanup → Write one final record
     """
 
     request: InferenceRequest
     service: Any
     disconnect: asyncio.Task
+    intake_context: RequestContext | None = None
     slot: Any = None
     handle: RequestHandle | None = None
     finish_task: asyncio.Task | None = None
@@ -98,6 +91,9 @@ class RequestSession:
     client_request_id: str | None = None
     warmup: bool = False
     status_code: int | None = None
+    body_bytes: int | None = None
+    upload_ms: float | None = None
+    timeout_stage: str | None = None
 
     async def events(self):
         """Observe upstream text and usage without changing engine events.
@@ -139,8 +135,7 @@ class RequestSession:
     async def _finish(self, outcome: str) -> None:
         """Confirm engine cleanup before releasing capacity. Retain uncertain work for later reconciliation.
 
-        Flow: Outcome received → Confirm incomplete engine work cleanup → Release confirmed slot or
-        retain uncertain slot → Stop disconnect watcher → Append one final record
+        Flow: Outcome received → Confirm incomplete engine work cleanup → Release confirmed slot or retain uncertain slot → Stop disconnect watcher → Append one final record
         If confirmation fails: Store pending session → Record abort_unconfirmed
         """
         confirmed = True
@@ -166,6 +161,9 @@ class RequestSession:
             "model": self.service.cfg.model["logical_name"],
             "served_model_name": self.service.cfg.model["served_model_name"],
             "arrival_monotonic_s": self.request.arrival_time,
+            "body_bytes": self.body_bytes,
+            "upload_ms": self.upload_ms,
+            "timeout_stage": self.timeout_stage,
             "deadline_monotonic_s": self.request.deadline,
             "admitted_monotonic_s": self.admitted_at,
             "dispatched_monotonic_s": self.dispatched_at,
@@ -181,6 +179,8 @@ class RequestSession:
             "requested_outcome": outcome,
             "abort_confirmed": confirmed if self.handle and not self.handle.completed else None,
         })
+        if self.intake_context is not None:
+            self.intake_context.recorded = True
 
 
 class ServiceState:
@@ -320,8 +320,7 @@ class DisconnectedResponse(Response):
 def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any = None) -> FastAPI:
     """Create the common service from checked settings and an optional controlled test backend.
 
-    Flow: Settings received → Load or check configuration → Create service state → Register
-    lifecycle and handlers → Return application
+    Flow: Settings received → Load or check configuration → Create service state → Register intake middleware, lifecycle, and handlers → Return application
     """
     cfg = load_service_config(cfg) if isinstance(cfg, str) else validate_service_config(cfg)
     state = ServiceState(cfg, client or EngineClient(cfg))
@@ -344,23 +343,39 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
 
     server = FastAPI(title="Single model inference service", lifespan=lifespan)
     server.state.service = state
+    server.add_middleware(RequestIntakeMiddleware, cfg=cfg, controller=state.controller)
 
     @server.exception_handler(RequestValidationError)
-    async def invalid(request: Request, error: RequestValidationError) -> JSONResponse:
-        """Record invalid input once and return serializable field errors.
+    @server.exception_handler(HTTPException)
+    async def invalid(request: Request, error: RequestValidationError | HTTPException) -> Response:
+        """Record invalid input through cancellation. Preserve framework response errors.
 
-        Flow: Schema error received → Create request identity → Record invalid input → Build field
-        errors → Return status 422
+        Flow: Schema or parsing error received → Read intake context → Finish one protected record → Return field or parsing error
+        Other framework errors: Use the default handler
         """
-        request_id = uuid.uuid4().hex
-        await asyncio.to_thread(record_outcome, cfg.telemetry_path, {
+        context: RequestContext | None = getattr(request.state, "intake_context", None)
+        if isinstance(error, HTTPException) and (context is None or error.status_code != 400):
+            return await http_exception_handler(request, error)
+        status = error.status_code if isinstance(error, HTTPException) else 422
+        request_id = context.request_id if context is not None else uuid.uuid4().hex
+        finished = time.monotonic()
+        await finish_cleanup(asyncio.to_thread(record_outcome, cfg.telemetry_path, {
             "request_id": request_id, "runtime": cfg.runtime, "model": cfg.model["logical_name"],
-            "record_kind": "service", "endpoint": "gateway", "status_code": 422,
-            "run_id": _benchmark_id(request, "X-Benchmark-Run-Id"),
-            "client_request_id": _benchmark_id(request, "X-Benchmark-Request-Id"),
-            "warmup": request.headers.get("X-Benchmark-Warmup") == "1",
-            "outcome": "invalid_input", "finished_monotonic_s": time.monotonic(),
-        })
+            "record_kind": "service", "endpoint": "gateway", "status_code": status,
+            "run_id": None if context is None else context.run_id,
+            "client_request_id": None if context is None else context.client_request_id,
+            "warmup": False if context is None else context.warmup,
+            "outcome": "invalid_input",
+            "arrival_monotonic_s": context.arrival_time if context is not None else None,
+            "finished_monotonic_s": finished,
+            "total_ms": None if context is None else (finished - context.arrival_time) * 1000.0,
+            "body_bytes": None if context is None else context.body_bytes,
+            "upload_ms": None if context is None else context.upload_ms,
+        }))
+        if context is not None:
+            context.recorded = True
+        if isinstance(error, HTTPException):
+            return await http_exception_handler(request, error)
         fields = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in error.errors()]
         return JSONResponse({"detail": fields, "request_id": request_id}, status_code=422)
 
@@ -368,8 +383,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
     async def health() -> dict:
         """Return process health and current admission counts.
 
-        Flow: Health request received → Read process identity and admission counts → Count pending
-        aborts → Return process health
+        Flow: Health request received → Read process identity and intake and admission counts → Count pending aborts → Return process health
         """
         return {"ok": True, "process_id": os.getpid(), "runtime": cfg.runtime, "model": cfg.model["logical_name"],
                 "admission": state.controller.snapshot(), "abort_pending": len(state.pending)}
@@ -388,23 +402,27 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
     async def generate(req: GenRequest, request: Request) -> Response:
         """Check input, acquire admission, and execute within one deadline. Preserve ownership through cleanup.
 
-        Flow: Input checked → Set one deadline → Start disconnect watcher → Check output limit and
-        pending work → Acquire slot → Check readiness → Open upstream response → Stream or collect
-        output
+        Flow: Intake context received → Reuse its identity and arrival time → Set deadline → Check input and pending work → Acquire slot → Run request → Return response
         At completion or failure: Finish session unless stream response owns cleanup
         If request fails: Map error → Return field, retry, or timeout response
         If caller disconnects: Return without transport writes
         """
-        started = time.monotonic()
+        context: RequestContext | None = getattr(request.state, "intake_context", None)
+        started = context.arrival_time if context is not None else time.monotonic()
         envelope = InferenceRequest(prompt=req.prompt, max_tokens=req.max_tokens,
             priority=req.priority, arrival_time=started,
-            deadline=compute_deadline(cfg.timeouts, req.priority, req.timeout_s, now=started))
+            deadline=compute_deadline(cfg.timeouts, req.priority, req.timeout_s, now=started),
+            request_id=context.request_id if context is not None else uuid.uuid4().hex)
         session = RequestSession(envelope, state, asyncio.create_task(watch_disconnect(request)),
-            run_id=_benchmark_id(request, "X-Benchmark-Run-Id"),
-            client_request_id=_benchmark_id(request, "X-Benchmark-Request-Id"),
-            warmup=request.headers.get("X-Benchmark-Warmup") == "1")
+            intake_context=context,
+            run_id=None if context is None else context.run_id,
+            client_request_id=None if context is None else context.client_request_id,
+            warmup=False if context is None else context.warmup,
+            body_bytes=None if context is None else context.body_bytes,
+            upload_ms=None if context is None else context.upload_ms)
         outcome = "completed"
         try:
+            check(envelope.deadline, "intake")
             if req.max_tokens > cfg.max_output_tokens:
                 outcome = "invalid_input"
                 session.status_code = 422
@@ -447,6 +465,8 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
         except (Exception, asyncio.CancelledError) as error:
             status, outcome, headers = _error(error)
             session.status_code = status
+            if isinstance(error, ExecutionTimeout):
+                session.timeout_stage = error.stage
             if outcome == "cancelled":
                 return DisconnectedResponse(status_code=499)
             body = {"reason": outcome, "request_id": envelope.request_id}
