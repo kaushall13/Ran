@@ -6,18 +6,19 @@ Keep request handles until completion or confirmed engine cancellation.
 Use an explicit transport capacity for benchmark calls.
 Use a separate token connection pool for native prompt counts.
 
-Flow: Service opens both clients → Native count runs before admission → Generation request sent →
-Engine events converted → Completion recorded → Both clients closed
-If work stops early: Abort requested → Adapter confirmation checked → Cleanup result
-returned
+Flow: Service opens both clients → Backend identity is checked → Native count runs before admission →
+Generation request carries adapter identity → Events converted → Completion recorded → Clients closed
+If work stops early: Matching abort requested → Adapter confirmation checked → Cleanup result returned
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from collections.abc import AsyncIterator
 from typing import Any
 import json
 import math
+import re
 import time
 
 import httpx
@@ -66,6 +67,7 @@ class RequestHandle:
     response: httpx.Response | None = None
     sent: bool = False
     completed: bool = False
+    control_instance_id: str | None = None
 
 
 class EngineClient:
@@ -86,6 +88,7 @@ class EngineClient:
         self._transport = transport
         self.http: httpx.AsyncClient | None = None
         self.token_http: httpx.AsyncClient | None = None
+        self._control_instance_id: str | None = None
 
     async def open(self, *, max_connections: int | None = None) -> None:
         """Create the shared client with a checked connection limit and connection time.
@@ -96,6 +99,7 @@ class EngineClient:
         if type(limit) is not int or limit < 1:
             raise ValueError("max_connections must be a positive integer")
         try:
+            self._control_instance_id = None
             self.http = httpx.AsyncClient(
                 transport=self._transport, timeout=httpx.Timeout(None, connect=5.0, pool=5.0),
                 limits=httpx.Limits(max_connections=limit),
@@ -186,10 +190,9 @@ class EngineClient:
                         raise TokenizerUnavailable("tokenizer response could not close") from error
 
     async def ready(self) -> bool:
-        """Check backend health, served model identity, and the control adapter version.
+        """Check backend identity and bind the current control adapter instance.
 
-        Flow: Open client checked → Health requested → Model identity checked → Control protocol and
-        runtime checked → Return readiness
+        Flow: Open client checked → Health and model requested → Protocol and instance checked → Bind or compare identity → Return readiness
         If client is closed or response checks fail: Return false
         """
         if self.http is None:
@@ -203,15 +206,22 @@ class EngineClient:
             model_data, control_data = models.json(), control.json()
             if not isinstance(model_data, dict) or not isinstance(control_data, dict):
                 return False
+            instance_id = control_data.get("instance_id")
+            if (control_data.get("protocol") != 2 or control_data.get("runtime") != self.cfg.runtime
+                    or not isinstance(instance_id, str) or re.fullmatch(r"[a-f0-9]{32}", instance_id) is None):
+                return False
             identities = model_data.get("data")
             if not isinstance(identities, list) or any(
                 not isinstance(model, dict) or not isinstance(model.get("id"), str)
                 for model in identities
             ):
                 return False
-            return (any(model["id"] == self.cfg.model["served_model_name"] for model in identities)
-                    and control_data.get("protocol") == 1
-                    and control_data.get("runtime") == self.cfg.runtime)
+            if not any(model["id"] == self.cfg.model["served_model_name"] for model in identities):
+                return False
+            if self._control_instance_id is not None and self._control_instance_id != instance_id:
+                return False
+            self._control_instance_id = instance_id
+            return True
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return False
 
@@ -219,8 +229,7 @@ class EngineClient:
                            handle: RequestHandle | None = None) -> RequestHandle:
         """Send checked input to the engine. Open its response before the service sends stream headers.
 
-        Flow: Client and input checked → Budget checked → Engine payload built → Handle marked sent
-        → Stream response opened → Handle returned
+        Flow: Client and input checked → Budget starts → Optional readiness binds adapter identity → Engine payload built → Handle marked sent → Stream response opened → Handle returned
         If engine rejects input: Response read and closed → Raise BackendInputError
         If other dispatch errors occur: Raise BackendError
         """
@@ -229,7 +238,21 @@ class EngineClient:
         req.validate()
         if budget_s <= 0:
             raise BackendError("request budget expired before dispatch")
+        deadline = time.monotonic() + budget_s
+        remaining = deadline - time.monotonic()
+        if self._control_instance_id is None:
+            try:
+                async with asyncio.timeout(remaining):
+                    ready = await self.ready()
+            except TimeoutError as error:
+                raise BackendError("request budget expired before dispatch") from error
+            if not ready:
+                raise BackendError("backend is not ready")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or self._control_instance_id is None:
+            raise BackendError("request budget expired before dispatch")
         handle = handle or RequestHandle(req, self)
+        handle.control_instance_id = self._control_instance_id
         if self.cfg.runtime == "vllm":
             endpoint = "/v1/completions"
             payload = {"model": self.cfg.model["served_model_name"], "prompt": req.prompt,
@@ -241,7 +264,8 @@ class EngineClient:
                        "sampling_params": {"max_new_tokens": req.max_tokens, "temperature": 0.0}}
         request = self.http.build_request(
             "POST", f"{self.root_url}{endpoint}", json=payload,
-            headers={"X-Request-Id": req.request_id}, timeout=budget_s,
+            headers={"X-Request-Id": req.request_id,
+                     "X-Control-Instance-Id": self._control_instance_id}, timeout=remaining,
         )
         handle.sent = True
         try:
@@ -331,34 +355,45 @@ class EngineClient:
                     raise BackendError("engine abort was not confirmed")
 
     async def cancel(self, handle: RequestHandle) -> bool:
-        """Close the transport and request an engine abort. Return true only for adapter confirmation.
+        """Request abort and accept confirmation only for the same engine instance and request.
 
-        Flow: Response closed → Completion and dispatch state checked → Abort requested for sent
-        work → Adapter confirmation returned
-        If request completed or was not sent: Return true
-        If transport closure fails: Continue with the engine abort check
-        If client is closed or abort response checks fail: Return false
+        Flow: Handle state checked → Set one cleanup deadline → Bound response closure → Request matching abort → Check structured confirmation → Return result
+        If response closure fails: Continue within the remaining budget
+        If identity, timing, transport, or response checks fail: Return false
         """
-        if handle.response is not None:
-            try:
-                await handle.response.aclose()
-            except Exception:
-                # Engine cleanup must continue after a transport closure failure.
-                pass
         if handle.completed or not handle.sent:
             return True
-        if self.http is None:
+        if self.http is None or handle.control_instance_id is None:
+            return False
+        deadline = time.monotonic() + self.cfg.cleanup_timeout_s
+        if handle.response is not None:
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    async with asyncio.timeout(min(0.5, remaining / 2)):
+                        await handle.response.aclose()
+            except Exception:
+                pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
         try:
             response = await self.http.post(
-                f"{self.root_url}/_control/abort", json={"request_id": handle.request.request_id},
-                timeout=self.cfg.cleanup_timeout_s,
+                f"{self.root_url}/_control/abort",
+                json={"request_id": handle.request.request_id,
+                      "instance_id": handle.control_instance_id},
+                timeout=remaining,
             )
             if not response.is_success:
                 return False
             confirmation = response.json()
-            return isinstance(confirmation, dict) and confirmation.get("confirmed") is True
-        except (httpx.HTTPError, ValueError):
+            return (isinstance(confirmation, dict)
+                    and confirmation.get("protocol") == 2
+                    and confirmation.get("runtime") == self.cfg.runtime
+                    and confirmation.get("request_id") == handle.request.request_id
+                    and confirmation.get("instance_id") == handle.control_instance_id
+                    and confirmation.get("confirmed") is True)
+        except (httpx.HTTPError, ValueError, TimeoutError):
             return False
 
     async def close(self) -> None:
@@ -377,5 +412,6 @@ class EngineClient:
                         failure = error
                 finally:
                     setattr(self, client_name, None)
+        self._control_instance_id = None
         if failure is not None:
             raise failure

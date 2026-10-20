@@ -253,7 +253,20 @@ def test_token_count_uses_connections_outside_generation_pool(tmp_path):
                 if size:
                     await reader.readexactly(size)
                 path = request_line.decode("latin1").split(" ")[1]
-                if path == "/v1/completions":
+                if path == "/health":
+                    body = b"{}"
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n")
+                    writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+                elif path == "/v1/models":
+                    body = json.dumps({"data": [{"id": cfg.model["served_model_name"]}]}).encode()
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n")
+                    writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+                elif path == "/_control/info":
+                    body = json.dumps({"protocol": 2, "runtime": "vllm",
+                                       "instance_id": "a" * 32}).encode()
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n")
+                    writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+                elif path == "/v1/completions":
                     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
                     await writer.drain()
                     first = b'data: {"choices":[{"text":"held"}]}\n\n'

@@ -7,6 +7,7 @@ Flow: Test selects delay and failure settings → Controlled backend records dis
 produced → Completion or cancellation state inspected
 """
 import asyncio
+import uuid
 
 from inference.client import TokenizerUnavailable
 from inference.streaming import StreamEvent, StreamError
@@ -29,11 +30,13 @@ class FakeEngine:
         self.delay, self.confirmed, self.fail = delay, confirmed, fail
         self.count_delay, self.count_fail = count_delay, count_fail
         self.available = True
+        self.ready_calls = 0
         self.requests = []
         self.counts = []
         self.prompt_counts = {}
         self.active = set()
         self.cancelled = []
+        self.instance_id = uuid.uuid4().hex
 
     async def open(self):
         """Prepare the controlled backend without external resources.
@@ -54,6 +57,7 @@ class FakeEngine:
 
         Flow: Availability read → Current readiness returned
         """
+        self.ready_calls += 1
         return self.available
 
     async def count_prompt_tokens(self, prompt, timeout_s):
@@ -76,6 +80,7 @@ class FakeEngine:
         active → Handle returned
         """
         handle.sent = True
+        handle.control_instance_id = self.instance_id
         self.requests.append((req, budget_s))
         self.prompt_counts.setdefault(req.prompt, max(1, len(req.prompt.split())))
         self.active.add(req.request_id)

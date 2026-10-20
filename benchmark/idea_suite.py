@@ -4,7 +4,8 @@ JSON means JavaScript Object Notation. GPU means graphics processing unit.
 Percentiles describe observed samples. Three repeats do not establish statistical significance.
 Stream chunk gaps do not measure exact token gaps. Output limits do not guarantee output length.
 The engine cache remains warm between profiles and repeats. This suite does not isolate cache reuse.
-Flow: Check fixed cases and profiles → Run each repeat → Save partial evidence → Compare compatible inputs → Save report
+Each suite saves the recovery policy with its measurement settings.
+Flow: Check fixed cases and profiles → Run each repeat → Save settings and partial evidence → Compare compatible inputs → Save report
 """
 from __future__ import annotations
 
@@ -423,8 +424,13 @@ async def protection_checks(directory: Path, service_config: str) -> dict:
         result["final_gateway"] = health.json()
         result["final_engine_active"] = engine.json().get("active")
         admission = result["final_gateway"].get("admission", {})
+        recovery = result["final_gateway"].get("recovery", {})
         result["confirmed_idle"] = (ready.status_code == 200 and result["final_engine_active"] == {}
                                     and result["final_gateway"].get("abort_pending") == 0
+                                    and recovery.get("worker_state") == "running"
+                                    and recovery.get("pending") == recovery.get("exhausted") == 0
+                                    and recovery.get("registration_failures") == 0
+                                    and recovery.get("retained_tokens") == 0
                                     and all(admission.get(name) == 0 for name in ("in_flight", "queued", "intake_in_flight")))
     result["passed"] = (process.returncode == 0 and result["confirmed_idle"]
                         and all(result[name]["passed"] for name in ("upload_timeout", "body_too_large")))
@@ -489,7 +495,8 @@ async def run_suite(source: str | Path | dict, *, label: str, service_config: st
                          "timeouts": asdict(service.timeouts), "request": {"max_output_tokens": service.max_output_tokens,
                          "max_body_bytes": service.max_body_bytes, "max_upload_s": service.max_upload_s,
                          "tokenization_timeout_s": service.tokenization_timeout_s},
-                         "cleanup_timeout_s": service.cleanup_timeout_s},
+                         "cleanup_timeout_s": service.cleanup_timeout_s,
+                         "recovery": asdict(service.recovery)},
             "identity": None, "runs": [], "protection": {"status": "not_requested"}, "comparison": None}
     save_suite(directory, data)
     try:

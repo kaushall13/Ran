@@ -13,7 +13,8 @@ import pytest
 
 from benchmark.metrics import (RequestMetrics, latency_summary, percentile, summarize,
                                summarize_outcomes, throughput)
-from telemetry.metrics import RequestRecord, TelemetryRecord, record, record_outcome, summary
+from telemetry.metrics import (RecoveryRecord, RequestRecord, TelemetryRecord, record,
+                               record_outcome, record_recovery, summary)
 
 
 @pytest.mark.parametrize("quantile, expected", [(-10, 1), (0, 1), (1, 1), (50, 4),
@@ -148,6 +149,42 @@ def test_old_records_remain_readable_and_token_fields_are_checked():
         RequestRecord(admission_prompt_tokens=5, requested_output_tokens=3, token_cost=7)
     with pytest.raises(ValueError, match="tokenization_ms"):
         RequestRecord(tokenization_ms=float("nan"))
+
+
+def test_recovery_events_use_a_sibling_file_and_stay_out_of_request_summary(tmp_path):
+    """Store recovery events separately from request outcomes and latency.
+
+    Flow: Request outcome written → Recovery event appended to sibling file → Request summary remains unchanged
+    """
+    path = tmp_path / "requests.sglang.jsonl"
+    record_outcome(path, {"request_id": "a" * 32, "runtime": "sglang", "outcome": "abort_unconfirmed"})
+    recovery_path = record_recovery(path, {
+        "event": "recovered", "runtime": "sglang", "request_id": "a" * 32,
+        "instance_id": "b" * 32, "attempt": 2, "elapsed_pending_ms": 20.0,
+        "confirmed": True, "reserved_tokens": 12, "retained_tokens": 0,
+    })
+    assert recovery_path.name == "requests.sglang.recovery.jsonl"
+    assert len(path.read_text().splitlines()) == 1
+    assert len(recovery_path.read_text().splitlines()) == 1
+    assert summary(path)["outcomes"]["counts"]["abort_unconfirmed"] == 1
+
+
+@pytest.mark.parametrize("fields", [
+    {"event": "unknown"},
+    {"attempt": True},
+    {"confirmed": True, "retained_tokens": 1},
+    {"confirmed": False, "retained_tokens": 1},
+    {"elapsed_pending_ms": float("inf")},
+])
+def test_recovery_record_rejects_invalid_state(fields):
+    """Reject invalid retry labels, counts, and ownership measurements.
+
+    Flow: Valid recovery fields supplied → One field changed → Record validation rejects the state
+    """
+    base = {"request_id": "a" * 32, "instance_id": "b" * 32,
+            "reserved_tokens": 2, "retained_tokens": 2}
+    with pytest.raises(ValueError):
+        RecoveryRecord(**(base | fields))
 
 
 def test_latency_excludes_failures_warmup_and_unknown_outcomes():

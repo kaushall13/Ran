@@ -7,6 +7,7 @@ Flow: Controlled service configured → Bounded bodies read → Valid and invali
 import asyncio
 import json
 import threading
+import time
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from inference.api import create_app
 from inference.config import load_service_config
+from inference.recovery import RecoveryPolicy
 from tests.fakes import FakeEngine
 
 
@@ -181,7 +183,7 @@ def test_upload_preserves_selected_priority_and_original_arrival(tmp_path, timeo
             yield body[5:]
 
         app = create_app(cfg, client=engine)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post("/generate", content=upload(),
                                          headers={"content-type": "application/json"})
         assert response.status_code == (200 if timeout_s is None else 504)
@@ -254,7 +256,7 @@ def test_cancellation_during_validation_record_writes_once(tmp_path, monkeypatch
         """
 
         app = create_app(cfg, client=FakeEngine())
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             task = asyncio.create_task(client.post("/generate", json={"prompt": ""}))
             try:
                 assert await asyncio.to_thread(started.wait, 2)
@@ -315,31 +317,45 @@ def test_execution_expiry_confirms_cleanup(tmp_path):
     assert len(rows(cfg)) == 1
 
 
-def test_uncertain_abort_retains_capacity_until_reconciliation(tmp_path):
-    """Block dispatch after an uncertain abort. Restore capacity after later confirmation without another final record.
+def test_uncertain_abort_recovers_without_readiness_probe(tmp_path):
+    """Recover uncertain cleanup automatically and keep the original request outcome unchanged.
 
-    Flow: Abort confirmation disabled → Generation expires → Retained capacity and blocked
-    dispatch checked → Confirmation enabled → Readiness retry releases capacity → Final records
-    checked
+    Flow: Immediate abort fails → Capacity remains held → Readiness observes failure → Worker confirms cleanup → Replacement request succeeds → Separate recovery event checked
     """
     cfg, engine = settings(tmp_path), FakeEngine(delay=1, confirmed=False)
+    cfg.recovery = RecoveryPolicy(max_retries=3, initial_delay_s=0.02, max_delay_s=0.04)
     with TestClient(create_app(cfg, client=engine)) as client:
-        client.post("/generate", json={"prompt": "x", "timeout_s": 0.02})
+        response = client.post("/generate", json={"prompt": "x", "timeout_s": 0.02})
+        assert response.status_code == 504
         assert client.get("/health").json()["admission"]["in_flight"] == 1
+        ready_calls = engine.ready_calls
         assert client.get("/ready").status_code == 503
         assert client.post("/generate", json={"prompt": "y"}).status_code == 503
+        assert engine.ready_calls == ready_calls
         assert len(engine.requests) == 1
         engine.confirmed = True
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            health = client.get("/health").json()
+            if health["recovery"]["pending"] == 0:
+                break
+            time.sleep(0.01)
+        assert health["recovery"]["pending"] == 0
+        assert health["recovery"]["recovered"] == 1
+        assert health["admission"]["in_flight"] == 0
         assert client.get("/ready").status_code == 200
-        assert client.get("/health").json()["admission"]["in_flight"] == 0
-    assert [r["outcome"] for r in rows(cfg)] == ["abort_unconfirmed", "backend_error"]
+        assert client.post("/generate", json={"prompt": "replacement"}).status_code == 200
+    assert [r["outcome"] for r in rows(cfg)] == ["abort_unconfirmed", "backend_error", "completed"]
+    recovery_path = cfg.telemetry_path.with_name(f"{cfg.telemetry_path.stem}.recovery.jsonl")
+    recovery_events = [json.loads(line) for line in recovery_path.read_text().splitlines()]
+    assert recovery_events[-1]["event"] == "recovered"
 
 
 
-def test_abort_exception_keeps_readiness_false_and_capacity_owned(tmp_path):
-    """Keep uncertain capacity when a readiness cleanup retry raises an error.
+def test_abort_exception_exhaustion_retains_capacity(tmp_path):
+    """Keep uncertain capacity after automatic cleanup attempts fail.
 
-    Flow: Cancellation failure supplied → Request expires → Check unavailable readiness and retained slot → Close backend
+    Flow: Cleanup errors supplied → Request expires → Worker exhausts retries → Readiness stays false and capacity stays owned
     """
     class BrokenAbort(FakeEngine):
         """Raise an error instead of confirming request cancellation.
@@ -354,33 +370,61 @@ def test_abort_exception_keeps_readiness_false_and_capacity_owned(tmp_path):
             raise RuntimeError("controlled abort failure")
 
     cfg, engine = settings(tmp_path), BrokenAbort(delay=1)
+    cfg.recovery = RecoveryPolicy(max_retries=2, initial_delay_s=0.005, max_delay_s=0.01)
     with TestClient(create_app(cfg, client=engine)) as client:
         client.post("/generate", json={"prompt": "x", "timeout_s": 0.02})
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            health = client.get("/health").json()
+            if health["recovery"]["exhausted"]:
+                break
+            time.sleep(0.005)
+        assert health["recovery"]["exhausted"] == 1
         assert client.get("/ready").status_code == 503
-        assert client.get("/health").json()["admission"]["in_flight"] == 1
+        assert health["admission"]["in_flight"] == 1
     assert not engine.available
     assert [row["outcome"] for row in rows(cfg)] == ["abort_unconfirmed"]
 
 
-def test_shutdown_closes_client_when_readiness_raises(tmp_path):
-    """Close the backend transport even when the shutdown readiness check fails.
+def test_recovery_registration_failure_blocks_dispatch_and_keeps_record(tmp_path):
+    """Fail closed when the service cannot register uncertain ownership.
 
-    Flow: Failing readiness supplied → Service stops → Check propagated error and closed backend
+    Flow: Initial abort fails → Recovery registration raises → Admission remains held → Dispatch gate closes → One unconfirmed record remains
     """
-    class BrokenReady(FakeEngine):
-        """Raise a controlled readiness error.
+    cfg, engine = settings(tmp_path), FakeEngine(delay=1, confirmed=False)
+    with TestClient(create_app(cfg, client=engine)) as client:
+        recovery = client.app.state.service.recovery
 
-        Flow: Readiness requested → Raise backend error
-        """
-        async def ready(self):
-            """Fail the readiness operation.
+        def reject_registration(*args, **kwargs):
+            """Raise a controlled registration error before ownership transfer.
 
-            Flow: Readiness called → Raise runtime error
+            Flow: Registration called → Controlled RuntimeError raised
             """
-            raise RuntimeError("controlled readiness failure")
+            raise RuntimeError("controlled registration failure")
 
-    engine = BrokenReady()
-    with pytest.raises(RuntimeError, match="controlled readiness failure"):
-        with TestClient(create_app(settings(tmp_path), client=engine)):
-            assert engine.available
+        recovery.add = reject_registration
+        response = client.post("/generate", json={"prompt": "x", "timeout_s": 0.02})
+        assert response.status_code == 504
+        health = client.get("/health").json()
+        assert health["recovery"]["registration_failures"] == 1
+        assert health["recovery"]["registration_failure_tokens"] > 0
+        assert health["admission"]["in_flight"] == 1
+        assert health["admission"]["reserved_tokens_in_flight"] > 0
+        assert client.get("/ready").status_code == 503
+        assert client.post("/generate", json={"prompt": "y"}).status_code == 503
+    outcomes = rows(cfg)
+    assert [row["outcome"] for row in outcomes] == ["abort_unconfirmed", "backend_error"]
+
+
+def test_shutdown_stops_worker_before_client_close(tmp_path):
+    """Stop the recovery worker before closing the shared client.
+
+    Flow: Service starts → Worker runs → Service stops → Worker settles → Client closes
+    """
+    engine = FakeEngine()
+    app = create_app(settings(tmp_path), client=engine)
+    with TestClient(app):
+        assert app.state.service.recovery.snapshot()["worker_state"] == "running"
+        assert engine.available
+    assert app.state.service.recovery.snapshot()["worker_state"] == "stopped"
     assert not engine.available

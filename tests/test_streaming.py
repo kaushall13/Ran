@@ -91,13 +91,22 @@ def test_split_transport_and_usage_only_events(tmp_path):
         Flow: Controlled client opened → Response requested → Fragmented events collected → Text,
         usage, and completion checked → Client closed
         """
+        cfg = settings(tmp_path)
+
         async def response(request):
             """Return the fragmented engine stream.
 
-            Flow: Request received → Fragmented stream created → Successful response returned
+            Flow: Readiness request received → Return protocol-2 identity or fragmented generation stream
             """
+            if request.url.path == "/health":
+                return httpx.Response(200)
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": cfg.model["served_model_name"]}]})
+            if request.url.path == "/_control/info":
+                return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                                  "instance_id": "a" * 32})
             return httpx.Response(200, stream=Fragments())
-        client = EngineClient(settings(tmp_path), transport=httpx.MockTransport(response))
+        client = EngineClient(cfg, transport=httpx.MockTransport(response))
         await client.open()
         handle = RequestHandle(InferenceRequest(prompt="x"), client)
         await client.open_request(handle.request, 1, handle)
@@ -129,12 +138,20 @@ def test_sglang_abort_event_is_not_reported_as_completion(tmp_path):
 
             Flow: Generation path received → Abort metadata encoded → Stream response returned
             """
+            if request.url.path == "/health":
+                return httpx.Response(200)
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": cfg.model["served_model_name"]}]})
+            if request.url.path == "/_control/info":
+                return httpx.Response(200, json={"protocol": 2, "runtime": "sglang",
+                                                  "instance_id": "b" * 32})
             if request.url.path == "/generate":
                 body = ('data: {"text":"","meta_info":{"prompt_tokens":1,"completion_tokens":1,'
                         '"finish_reason":{"type":"abort","status_code":400,"message":"input too long"}}}\n\n'
                         'data: [DONE]\n\n')
                 return httpx.Response(200, text=body)
-            return httpx.Response(200, json={"confirmed": True})
+            return httpx.Response(200, json={"protocol": 2, "runtime": "sglang",
+                                              "instance_id": "b" * 32})
 
         client = EngineClient(cfg, transport=httpx.MockTransport(response))
         await client.open()

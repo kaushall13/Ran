@@ -8,6 +8,7 @@ commands → Check request data copies
 import pytest
 
 from inference.config import load_service_config, validate_service_config
+from inference.recovery import RecoveryPolicy
 from inference.request import InferenceRequest
 from runtimes.vllm.serve import build_server_command
 
@@ -72,6 +73,19 @@ def test_sglang_prompt_limit_matches_backend_input_limit():
     cfg.model["max_prompt_tokens"] = cfg.model["max_model_len"] + 1
     with pytest.raises(ValueError, match="max_prompt_tokens"):
         validate_service_config(cfg)
+
+
+def test_recovery_policy_defaults_and_validation():
+    """Load the retry policy and reject unsafe counts, delays, and unknown keys.
+
+    Flow: Both service settings loaded → Defaults and limits checked → Invalid policies supplied → Rejections checked
+    """
+    for path in ("configs/service.yaml", "configs/service.sglang.yaml"):
+        assert load_service_config(path).recovery == RecoveryPolicy()
+    for values in ({"max_retries": True}, {"initial_delay_s": 0},
+                   {"max_delay_s": 0.1, "initial_delay_s": 1}, {"extra": 1}):
+        with pytest.raises(ValueError):
+            RecoveryPolicy.from_dict(values)
 
 
 def test_request_copies_caller_dictionaries():

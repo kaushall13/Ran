@@ -110,7 +110,15 @@ def test_successful_suite_and_comparison(controlled, tmp_path):
         Flow: Request received → Select control or generation response → Return controlled data
         """
         if request.url.path == "/_control/info":
-            return httpx.Response(200, json={"runtime": "vllm", "engine_version": "1"})
+            return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                              "instance_id": "a" * 32,
+                                              "engine_version": "1", "active": {}})
+        if request.url.path == "/health":
+            return httpx.Response(200)
+        if request.url.path == "/v1/models":
+            from inference.config import load_service_config
+            model_name = load_service_config("configs/service.yaml").model["served_model_name"]
+            return httpx.Response(200, json={"data": [{"id": model_name}]})
         if request.url.path == "/generate":
             return httpx.Response(200, stream=CompleteStream())
         return httpx.Response(404)
@@ -126,6 +134,9 @@ def test_successful_suite_and_comparison(controlled, tmp_path):
     assert data["runs"][0]["metrics"]["upload_ms"]["p10"] is None
     assert data["runs"][0]["hardware"]["power_w"]["n"] == 0
     assert data["runs"][0]["context_check"]["known_requests"] == 10
+    assert data["settings"]["recovery"] == {
+        "max_retries": 5, "initial_delay_s": 0.25, "max_delay_s": 4.0,
+    }
     assert data["aggregate"]["sequential"]["metrics.total_ms.p50"]["known_repeats"] == 2
     assert "p10/p50/p90" in (directory / "report.md").read_text()
     assert "| sequential | arithmetic | 2 |" in (directory / "report.md").read_text()
@@ -351,6 +362,7 @@ def test_direct_benchmark_keeps_output_limit_without_counting():
     Flow: Open direct client → Dispatch one case → Inspect requested paths and output limit → Close transports
     """
     paths = []
+    service = load_service_config("configs/service.yaml")
 
     async def respond(request):
         """Return generation output and record each transport path.
@@ -358,6 +370,13 @@ def test_direct_benchmark_keeps_output_limit_without_counting():
         Flow: Request received → Save path → Return complete stream
         """
         paths.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": service.model["served_model_name"]}]})
+        if request.url.path == "/_control/info":
+            return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                              "instance_id": "c" * 32})
         return httpx.Response(200, stream=CompleteStream())
 
     async def run():
@@ -375,4 +394,5 @@ def test_direct_benchmark_keeps_output_limit_without_counting():
     row = asyncio.run(run())
     assert row.outcome == "completed" and row.requested_output_tokens == 8
     assert row.admission_prompt_tokens is None and row.tokenization_ms is None
-    assert paths == ["/v1/completions"]
+    assert paths == ["/health", "/v1/models", "/_control/info", "/v1/completions"]
+    assert "/tokenize" not in paths

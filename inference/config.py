@@ -1,11 +1,11 @@
-"""Read checked settings and request intake limits for one model service.
+"""Read checked settings, request intake limits, and recovery limits for one model service.
 
 YAML means YAML Ain't Markup Language.
 Resolve file paths from the repository root. Permit one service worker and one backend.
 Keep engine settings in the selected runtime file.
 
-Flow: Service file selected → Resolve repository paths → Read service, request, and runtime settings →
-Build intake and admission limits → Check configuration → Return ServiceConfig
+Flow: Service file selected → Resolve repository paths → Read service, request, recovery, and runtime settings →
+Build checked limits → Return ServiceConfig
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import yaml
 
 from .concurrency import ConcurrencyConfig
+from .recovery import RecoveryPolicy
 from .timeout import TimeoutPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +34,7 @@ def _initial_admission() -> ConcurrencyConfig:
 
 @dataclass
 class ServiceConfig:
-    """Store service addresses, intake limits, token-count limits, admission limits, and model settings.
+    """Store service addresses, request limits, admission limits, recovery limits, and model settings.
 
     Flow: Caller supplies service and model settings → Store settings and defaults → Caller
     checks configuration → Settings select one backend
@@ -53,6 +54,7 @@ class ServiceConfig:
     telemetry_path: Path = ROOT / "results/service/requests.jsonl"
     cleanup_timeout_s: float = 5.0
     tokenization_timeout_s: float = 2.0
+    recovery: RecoveryPolicy = field(default_factory=RecoveryPolicy)
 
     @classmethod
     def from_runtime(cls, model: dict[str, Any]) -> "ServiceConfig":
@@ -109,6 +111,7 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
         raise ValueError("output limit must not exceed model context capacity")
     cfg.admission.__post_init__()
     cfg.timeouts.__post_init__()
+    cfg.recovery.__post_init__()
     return cfg
 
 
@@ -144,4 +147,5 @@ def load_service_config(path: str | Path) -> ServiceConfig:
         telemetry_path=ROOT / data.get("telemetry", {}).get("path", "results/service/requests.jsonl"),
         cleanup_timeout_s=data.get("timeouts", {}).get("cleanup_timeout_s", 5.0),
         tokenization_timeout_s=request.get("tokenization_timeout_s", 2.0),
+        recovery=RecoveryPolicy.from_dict(data.get("recovery", {})),
     ))

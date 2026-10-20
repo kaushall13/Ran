@@ -1,13 +1,13 @@
-"""Store one checked record for service and benchmark requests.
+"""Store checked request records and separate recovery events.
 
 JSON means JavaScript Object Notation. JSONL stores one JSON record per line.
 HTTP means Hypertext Transfer Protocol.
-Schema version 4 adds admission token counts and tokenization time.
-Accept schema versions 2 and 3 without rewriting saved records.
+Request schema version 4 adds admission token counts and tokenization time.
+Accept request schema versions 2 and 3 without rewriting saved records.
 Keep unknown measurements as null values. Serialize file writes with a thread lock.
 Reject nonfinite measurements before writing a record.
 
-Flow: Caller supplies request and intake fields → Check schema and measurements → Append shared record → Reader summarizes outcomes
+Flow: Caller supplies request or recovery fields → Check schema and measurements → Append to the correct log → Reader summarizes request outcomes
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import threading
 from typing import Any
 
 _RECORD_LOCK = threading.Lock()
+_RECOVERY_EVENTS = {"retry_failed", "recovered", "exhausted", "shutdown_unresolved", "worker_failed"}
 
 
 @dataclass
@@ -137,6 +138,68 @@ class RequestRecord:
             _check_measurement(value, "chunk_gaps_ms", allow_none=False)
 
 
+@dataclass
+class RecoveryRecord:
+    """Store one cleanup retry event outside request outcome statistics.
+
+    Flow: Recovery transition received → Check identity, event, and reservation fields → Append to the sibling recovery log
+    """
+
+    schema_version: int = 1
+    record_kind: str = "recovery"
+    event: str = "retry_failed"
+    runtime: str | None = None
+    request_id: str | None = None
+    instance_id: str | None = None
+    run_id: str | None = None
+    client_request_id: str | None = None
+    warmup: bool = False
+    attempt: int = 0
+    elapsed_pending_ms: float = 0.0
+    confirmed: bool = False
+    reserved_tokens: int = 1
+    retained_tokens: int = 1
+    exhausted: bool = False
+    failure_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject malformed recovery identity, event, timing, and capacity data.
+
+        Flow: Recovery record read → Check schema, labels, identities, and flags → Check attempt and token fields → Check finite elapsed time → Return or raise ValueError
+        """
+        if type(self.schema_version) is not int or self.schema_version != 1:
+            raise ValueError("recovery schema_version must be 1")
+        if self.record_kind != "recovery" or self.event not in _RECOVERY_EVENTS:
+            raise ValueError("invalid recovery record kind or event")
+        if self.runtime not in (None, "vllm", "sglang"):
+            raise ValueError("runtime must be vllm, sglang, or null")
+        for name in ("request_id", "instance_id", "run_id", "client_request_id"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} must contain text or null")
+        if type(self.warmup) is not bool or type(self.confirmed) is not bool or type(self.exhausted) is not bool:
+            raise ValueError("recovery flags must be booleans")
+        if type(self.attempt) is not int or self.attempt < 0:
+            raise ValueError("attempt must be a nonnegative integer")
+        if (type(self.reserved_tokens) is not int or self.reserved_tokens < 1
+                or type(self.retained_tokens) is not int
+                or not 0 <= self.retained_tokens <= self.reserved_tokens):
+            raise ValueError("recovery token counts are invalid")
+        _check_measurement(self.elapsed_pending_ms, "elapsed_pending_ms", allow_none=False)
+        if self.confirmed != (self.retained_tokens == 0):
+            raise ValueError("confirmed recovery must retain zero tokens")
+        if not self.confirmed and self.retained_tokens != self.reserved_tokens:
+            raise ValueError("unconfirmed recovery must retain the full reservation")
+        if self.confirmed != (self.event == "recovered"):
+            raise ValueError("only a recovered event can confirm cleanup")
+        if self.failure_reason is not None and self.failure_reason not in (
+            "unconfirmed", "cancel_error", "release_error", "worker_error", "shutdown",
+        ):
+            raise ValueError("failure_reason must use a safe recovery category or null")
+        if self.confirmed and self.failure_reason is not None:
+            raise ValueError("confirmed recovery cannot contain a failure reason")
+
+
 def _check_measurement(value: Any, name: str, *, allow_none: bool = True) -> None:
     """Check a numeric measurement without replacing a missing value.
 
@@ -152,8 +215,8 @@ def _check_measurement(value: Any, name: str, *, allow_none: bool = True) -> Non
 TelemetryRecord = RequestRecord
 
 
-def record(rec: RequestRecord, path: str | Path) -> None:
-    """Check and append one shared request record under the write lock.
+def record(rec: RequestRecord | RecoveryRecord, path: str | Path) -> None:
+    """Check and append one request or recovery record under the write lock.
 
     Flow: Record and path supplied → Recheck measurements → Encode record → Create directory
     → Acquire write lock → Append one line
@@ -177,6 +240,17 @@ def record_outcome(path: str | Path, outcome: dict) -> None:
     data = dict(outcome)
     data.setdefault("record_kind", "service")
     record(RequestRecord(**data), path)
+
+
+def record_recovery(path: str | Path, event: dict) -> Path:
+    """Append one checked recovery event beside the request log.
+
+    Flow: Request log path and event received → Derive sibling recovery path → Check and append one recovery record → Return recovery path
+    """
+    source = Path(path)
+    target = source.with_name(f"{source.stem}.recovery.jsonl")
+    record(RecoveryRecord(**dict(event)), target)
+    return target
 
 
 def summary(path: str | Path) -> dict:

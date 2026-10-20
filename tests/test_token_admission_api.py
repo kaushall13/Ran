@@ -182,7 +182,8 @@ def test_disconnect_during_tokenization_cancels_count_and_records_once(tmp_path)
             "headers": [(b"content-type", b"application/json")],
             "server": ("test", 80), "client": ("test", 1),
         }
-        await app(scope, receive, send)
+        async with app.router.lifespan_context(app):
+            await app(scope, receive, send)
         assert not sent
         assert app.state.service.controller.snapshot()["intake_in_flight"] == 0
         assert not engine.requests

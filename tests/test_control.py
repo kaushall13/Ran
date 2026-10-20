@@ -80,8 +80,13 @@ def test_control_attaches_before_or_after_stack_build(stack_exists):
     attach_control(app, "vllm")
     request_id = uuid.uuid4().hex
     with TestClient(app) as client:
-        response = client.post("/_control/abort", json={"request_id": request_id})
-        assert response.json()["confirmed"] is True
+        info = client.get("/_control/info").json()
+        response = client.post("/_control/abort", json={"request_id": request_id,
+                                                           "instance_id": info["instance_id"]})
+        assert response.json() == {"protocol": 2, "runtime": "vllm",
+                                   "instance_id": info["instance_id"],
+                                   "request_id": request_id, "confirmed": True}
+        assert info["protocol"] == 2
         assert engine.calls == [f"cmpl-{request_id}-0"]
         assert engine.engine_core.calls == [("pause", {"mode": "keep", "clear_cache": False}), ("resume", {})]
         assert client.post("/v1/completions", headers={"X-Request-Id": request_id}, json={}).status_code == 409
@@ -102,3 +107,39 @@ def test_control_rejects_invalid_abort_body(body):
         assert response.status_code == 422
         assert engine.calls == []
         assert engine.engine_core.calls == []
+
+
+def test_wrong_adapter_identity_does_not_change_engine_state():
+    """Reject an abort from another adapter instance before engine state changes.
+
+    Flow: Adapter identity read → Wrong identity supplied → Conflict returned → Engine and tombstone state remain unchanged
+    """
+    app, engine = FastAPI(), Engine()
+    app.state.engine_client = engine
+    attach_control(app, "vllm")
+    request_id = uuid.uuid4().hex
+    with TestClient(app) as client:
+        response = client.post("/_control/abort", json={"request_id": request_id,
+                                                          "instance_id": "0" * 32})
+        assert response.status_code == 409
+        assert engine.calls == []
+        assert engine.engine_core.calls == []
+        assert client.post("/v1/completions", headers={"X-Request-Id": request_id},
+                           json={}).status_code == 404
+
+
+def test_generation_rejects_wrong_adapter_header_before_tracking():
+    """Reject a managed generation request from a replaced adapter before engine work.
+
+    Flow: Adapter identity created → Wrong identity header supplied → Conflict returned → Active request state remains empty
+    """
+    app, engine = FastAPI(), Engine()
+    app.state.engine_client = engine
+    attach_control(app, "vllm")
+    with TestClient(app) as client:
+        response = client.post("/v1/completions",
+                               headers={"X-Request-Id": uuid.uuid4().hex,
+                                        "X-Control-Instance-Id": "0" * 32}, json={})
+        assert response.status_code == 409
+        assert client.get("/_control/info").json()["active"] == {}
+        assert engine.calls == []

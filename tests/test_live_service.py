@@ -43,24 +43,26 @@ def terminal_record(request_id):
 
 
 def wait_idle(client):
-    """Wait for all admission resources to return and require confirmed backend readiness.
+    """Wait for automatic recovery and require confirmed backend readiness.
 
-    Flow: Service state polled → Zero intake, request, queue, token, and pending counts checked → Readiness checked →
-    Empty engine state checked → Return
-    If work remains: Retry reconciliation and poll
+    Flow: Health state polled → Zero intake, request, queue, token, and recovery counts checked → Readiness checked once → Empty engine state checked → Return
+    If work remains: Continue polling health without triggering retries
     If deadline expires: Fail test
     """
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         health = client.get(f"{SERVICE}/health").json()
+        recovery = health["recovery"]
         if (health["admission"]["in_flight"] == health["admission"]["queued"]
                 == health["admission"]["reserved_tokens_in_flight"]
                 == health["admission"]["intake_in_flight"]
-                == health["abort_pending"] == 0):
+                == health["abort_pending"] == recovery["pending"]
+                == recovery["exhausted"] == recovery["retained_tokens"] == 0
+                and recovery["registration_failures"] == 0
+                and recovery["worker_state"] == "running"):
             assert client.get(f"{SERVICE}/ready").status_code == 200
             if client.get(f"{ENGINE}/_control/info").json()["active"] == {}:
                 return
-        client.get(f"{SERVICE}/ready")
         time.sleep(0.05)
     pytest.fail("engine cleanup or admission release did not complete")
 

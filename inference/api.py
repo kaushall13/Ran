@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import math
 import os
 import time
@@ -35,8 +36,11 @@ from .concurrency import AdmissionController, AdmissionRejected, QueueTimeout, f
 from .config import ServiceConfig, load_service_config, validate_service_config
 from .intake import RequestContext, RequestIntakeMiddleware
 from .request import InferenceRequest, TokenCapacityError
+from .recovery import CancellationRecovery
 from .streaming import StreamError, StreamEvent, collect_text, encode_event
 from .timeout import ExecutionTimeout, check, compute_deadline, queue_budget_s
+
+logger = logging.getLogger(__name__)
 
 
 class GenRequest(BaseModel):
@@ -167,10 +171,10 @@ class RequestSession:
         await finish_cleanup(self.finish_task)
 
     async def _finish(self, outcome: str) -> None:
-        """Confirm engine cleanup before releasing capacity. Retain uncertain work for later reconciliation.
+        """Confirm engine cleanup before release. Register uncertain work for automatic recovery.
 
-        Flow: Outcome received → Confirm incomplete engine work cleanup → Release confirmed slot or retain uncertain slot → Stop disconnect watcher → Append one final record
-        If confirmation fails: Store pending session → Record abort_unconfirmed
+        Flow: Outcome received → Confirm incomplete engine work → Release confirmed slot or register ownership → Block dispatch if registration fails → Stop disconnect watcher → Append one final record
+        If confirmation fails: Retain slot and token reservation → Record abort_unconfirmed
         """
         confirmed = True
         if self.handle is not None and not self.handle.completed:
@@ -182,7 +186,19 @@ class RequestSession:
             if confirmed:
                 await self.slot.__aexit__(None, None, None)
             else:
-                self.service.pending[self.request.request_id] = self
+                if self.reserved_tokens is None:
+                    self.service.recovery.registration_failed(None)
+                    logger.error("Unconfirmed request cleanup has no token reservation")
+                else:
+                    try:
+                        self.service.recovery.add(
+                            self.handle, self.slot, reserved_tokens=self.reserved_tokens,
+                            run_id=self.run_id, client_request_id=self.client_request_id,
+                            warmup=self.warmup,
+                        )
+                    except Exception:
+                        self.service.recovery.registration_failed(self.reserved_tokens)
+                        logger.exception("Unconfirmed request cleanup could not enter recovery")
         self.disconnect.cancel()
         await asyncio.gather(self.disconnect, return_exceptions=True)
         finished = time.monotonic()
@@ -224,41 +240,38 @@ class RequestSession:
 
 
 class ServiceState:
-    """Store one controller, engine client, and uncertain cleanup set.
+    """Store one admission controller, engine client, and recovery manager.
 
-    Flow: Create one controller and client → Track uncertain sessions → Retry cleanup during
-    readiness → Permit dispatch when backend state is ready
+    Flow: Create admission and recovery controls → Start recovery with service lifecycle → Gate new dispatch while ownership is uncertain → Check backend readiness
     """
 
     def __init__(self, cfg: ServiceConfig, client: Any):
         """Create service state for one backend and one process.
 
-        Flow: Settings and client received → Create admission controller → Create pending session
-        mapping → Create reconciliation lock
+        Flow: Settings and client received → Create admission controller → Create bounded recovery manager → Mark service active
         """
         self.cfg, self.client = cfg, client
         self.controller = AdmissionController(cfg.admission)
-        self.pending: dict[str, RequestSession] = {}
-        self.guard = asyncio.Lock()
+        self.recovery = CancellationRecovery(
+            cfg.recovery, max_pending=cfg.admission.max_in_flight,
+            telemetry_path=str(cfg.telemetry_path),
+        )
+        self.stopping = False
 
     async def ready(self) -> bool:
-        """Retry uncertain aborts. Permit dispatch only after all aborts and backend checks succeed.
+        """Check recovery state and backend readiness without starting cleanup attempts.
 
-        Flow: Acquire reconciliation lock → Retry pending aborts → Release confirmed pending slots →
-        Check backend identity and health → Return readiness
-        If pending work remains or cleanup fails: Return False
-        If caller cancels during release: Finish release and remove pending ownership
+        Flow: Check local dispatch gate → Check backend identity and health → Recheck local gate → Return readiness
+        If cleanup is pending or the worker is not healthy: Return false
         """
-        async with self.guard:
-            for request_id, session in list(self.pending.items()):
-                try:
-                    confirmed = await cancel_and_wait(session.handle)
-                except Exception:
-                    return False
-                if confirmed:
-                    await finish_cleanup(session.slot.__aexit__(None, None, None))
-                    del self.pending[request_id]
-            return not self.pending and await self.client.ready()
+        return self.can_dispatch() and await self.client.ready() and self.can_dispatch()
+
+    def can_dispatch(self) -> bool:
+        """Block new work during pending cleanup or service shutdown.
+
+        Flow: Shutdown and worker state read → Require active service, running worker, and no pending abort → Return result
+        """
+        return not self.stopping and self.recovery.can_dispatch()
 
 
 def _error(error: BaseException) -> tuple[int, str, dict[str, str]]:
@@ -371,19 +384,20 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
 
     @asynccontextmanager
     async def lifespan(server: FastAPI):
-        """Open the shared client at startup. Retry uncertain cleanup before closing connections.
+        """Start recovery after opening the client. Stop recovery before client closure.
 
-        Flow: Application starts → Open shared client → Yield serving period → Retry pending cleanup
-        at shutdown → Close shared client even if reconciliation fails
+        Flow: Application starts → Open shared client → Start recovery worker → Serve requests → Stop worker → Close shared client
+        If the worker does not settle: Keep the client open and report shutdown failure
         """
         await state.client.open()
+        state.recovery.start()
         try:
             yield
         finally:
-            try:
-                await state.ready()
-            finally:
-                await finish_cleanup(state.client.close())
+            state.stopping = True
+            if not await state.recovery.stop(cfg.cleanup_timeout_s):
+                raise RuntimeError("cancellation recovery did not stop before client shutdown")
+            await finish_cleanup(state.client.close())
 
     server = FastAPI(title="Single model inference service", lifespan=lifespan)
     server.state.service = state
@@ -425,28 +439,30 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
 
     @server.get("/health")
     async def health() -> dict:
-        """Return process health and current admission counts.
+        """Return process health, admission counts, and bounded recovery state.
 
-        Flow: Health request received → Read process identity and intake and admission counts → Count pending aborts → Return process health
+        Flow: Health request received → Read process identity and admission counts → Copy recovery snapshot → Return process health
         """
+        recovery = state.recovery.snapshot()
         return {"ok": True, "process_id": os.getpid(), "runtime": cfg.runtime, "model": cfg.model["logical_name"],
-                "admission": state.controller.snapshot(), "abort_pending": len(state.pending)}
+                "admission": state.controller.snapshot(), "abort_pending": recovery["pending"],
+                "recovery": recovery}
 
     @server.get("/ready")
     async def readiness() -> JSONResponse:
-        """Return readiness from model identity, engine health, and cleanup state.
+        """Return readiness from model identity, engine health, and recovery state.
 
-        Flow: Readiness request received → Retry uncertain cleanup and check backend → Return status
-        200 or 503 with readiness state
+        Flow: Readiness request received → Observe local recovery state and backend → Return status 200 or 503
         """
         ready = await state.ready()
-        return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
+        return JSONResponse({"ready": ready, "recovery": state.recovery.snapshot()},
+                            status_code=200 if ready else 503)
 
     @server.post("/generate")
     async def generate(req: GenRequest, request: Request) -> Response:
         """Check input, acquire admission, and execute within one deadline. Preserve ownership through cleanup.
 
-        Flow: Intake context received → Reuse its identity and arrival time → Set deadline → Check input and pending work → Prepare token cost → Acquire both capacities → Run request → Return response
+        Flow: Intake context received → Reuse its identity and arrival time → Set deadline → Check input and dispatch gate → Prepare token cost → Acquire both capacities → Run request → Return response
         At completion or failure: Finish session unless stream response owns cleanup
         If request fails: Map error → Return field, retry, or timeout response
         If caller disconnects: Return without transport writes
@@ -473,7 +489,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
                 session.status_code = 422
                 return JSONResponse({"detail": [{"loc": ["body", "max_tokens"],
                     "msg": f"max_tokens must be <= {cfg.max_output_tokens}"}]}, status_code=422)
-            if state.pending:
+            if not state.can_dispatch():
                 raise BackendError("engine cleanup is pending")
 
             token_cost = await session.prepare_tokens()
@@ -499,11 +515,19 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
             if not await run_with_deadline(state.ready(), envelope.deadline, session.disconnect):
                 raise BackendError("backend is not ready")
             budget = check(envelope.deadline, "dispatch")
-            if state.pending:
-                raise BackendError("engine cleanup is pending")
             session.handle = RequestHandle(envelope, state.client)
             session.dispatched_at = time.monotonic()
-            await run_with_deadline(state.client.open_request(envelope, budget, session.handle),
+            async def dispatch() -> None:
+                """Recheck recovery immediately before opening engine work.
+
+                Flow: Dispatch task starts → Check local recovery gate → Open engine request → Return handle
+                If cleanup becomes pending: Raise backend error before sending
+                """
+                if not state.can_dispatch():
+                    raise BackendError("engine cleanup is pending")
+                await state.client.open_request(envelope, budget, session.handle)
+
+            await run_with_deadline(dispatch(),
                                     envelope.deadline, session.disconnect)
             session.status_code = 200
             if req.stream:

@@ -13,12 +13,15 @@ import pytest
 
 from inference.api import create_app
 from inference.concurrency import ConcurrencyConfig
+from inference.recovery import RecoveryPolicy
 from tests.fakes import FakeEngine
 from tests.test_api import rows, settings
 
 
 async def call(app, body, *, on_send=None, messages=None):
     """Call the service with a complete body. Return response messages and permit controlled disconnect signals.
+
+    Run this helper inside the application lifespan.
 
     Flow: Complete body queued → Response collector prepared → Service scope built → Application
     called → Response messages returned
@@ -79,11 +82,12 @@ def test_disconnect_during_generation(tmp_path):
             if message["type"] == "http.response.body":
                 await messages.put({"type": "http.disconnect"})
 
-        output = await call(app, {"prompt": "x", "stream": True}, on_send=disconnect)
-        assert len(output) == 2
-        assert not engine.active
-        assert app.state.service.controller.snapshot()["in_flight"] == 0
-        assert [r["outcome"] for r in rows(cfg)] == ["cancelled"]
+        async with app.router.lifespan_context(app):
+            output = await call(app, {"prompt": "x", "stream": True}, on_send=disconnect)
+            assert len(output) == 2
+            assert not engine.active
+            assert app.state.service.controller.snapshot()["in_flight"] == 0
+            assert [r["outcome"] for r in rows(cfg)] == ["cancelled"]
     asyncio.run(run())
 
 
@@ -102,23 +106,24 @@ def test_disconnect_while_queued_and_overload_header(tmp_path):
         cfg, engine = settings(tmp_path), FakeEngine(delay=10)
         cfg.admission = ConcurrencyConfig(1, 1)
         app = create_app(cfg, client=engine)
-        state = app.state.service
-        holder_messages, waiter_messages = asyncio.Queue(), asyncio.Queue()
-        holder = asyncio.create_task(call(app, {"prompt": "holder"}, messages=holder_messages))
-        await wait_for_count(state.controller, "in_flight", 1)
-        waiter = asyncio.create_task(call(app, {"prompt": "waiter"}, messages=waiter_messages))
-        await wait_for_count(state.controller, "queued", 1)
-        rejected = await call(app, {"prompt": "rejected"})
-        assert rejected[0]["status"] == 429
-        assert dict(rejected[0]["headers"])[b"retry-after"] == b"1"
-        await waiter_messages.put({"type": "http.disconnect"})
-        assert await waiter == []
-        assert state.controller.snapshot()["queued"] == 0
-        await holder_messages.put({"type": "http.disconnect"})
-        await holder
-        assert len(engine.requests) == 1 and not engine.active
-        assert state.controller.snapshot()["in_flight"] == 0
-        assert sorted(r["outcome"] for r in rows(cfg)) == ["cancelled", "cancelled", "queue_full"]
+        async with app.router.lifespan_context(app):
+            state = app.state.service
+            holder_messages, waiter_messages = asyncio.Queue(), asyncio.Queue()
+            holder = asyncio.create_task(call(app, {"prompt": "holder"}, messages=holder_messages))
+            await wait_for_count(state.controller, "in_flight", 1)
+            waiter = asyncio.create_task(call(app, {"prompt": "waiter"}, messages=waiter_messages))
+            await wait_for_count(state.controller, "queued", 1)
+            rejected = await call(app, {"prompt": "rejected"})
+            assert rejected[0]["status"] == 429
+            assert dict(rejected[0]["headers"])[b"retry-after"] == b"1"
+            await waiter_messages.put({"type": "http.disconnect"})
+            assert await waiter == []
+            assert state.controller.snapshot()["queued"] == 0
+            await holder_messages.put({"type": "http.disconnect"})
+            await holder
+            assert len(engine.requests) == 1 and not engine.active
+            assert state.controller.snapshot()["in_flight"] == 0
+            assert sorted(r["outcome"] for r in rows(cfg)) == ["cancelled", "cancelled", "queue_full"]
     asyncio.run(run())
 
 
@@ -154,18 +159,19 @@ def test_slow_readiness_keeps_all_generation_waiters_bounded(tmp_path):
         cfg.admission = ConcurrencyConfig(2, 1)
         engine = SlowBackend()
         app = create_app(cfg, client=engine)
-        messages = [asyncio.Queue() for _ in range(3)]
-        tasks = [asyncio.create_task(call(app, {"prompt": str(i)}, messages=message))
-                 for i, message in enumerate(messages)]
-        await wait_for_count(app.state.service.controller, "queued", 1)
-        response = await call(app, {"prompt": "excess"})
-        assert response[0]["status"] == 429
-        assert app.state.service.controller.snapshot()["in_flight"] == 2
-        for message in messages:
-            await message.put({"type": "http.disconnect"})
-        await asyncio.gather(*tasks)
-        assert not engine.requests
-        assert app.state.service.controller.snapshot()["in_flight"] == 0
+        async with app.router.lifespan_context(app):
+            messages = [asyncio.Queue() for _ in range(3)]
+            tasks = [asyncio.create_task(call(app, {"prompt": str(i)}, messages=message))
+                     for i, message in enumerate(messages)]
+            await wait_for_count(app.state.service.controller, "queued", 1)
+            response = await call(app, {"prompt": "excess"})
+            assert response[0]["status"] == 429
+            assert app.state.service.controller.snapshot()["in_flight"] == 2
+            for message in messages:
+                await message.put({"type": "http.disconnect"})
+            await asyncio.gather(*tasks)
+            assert not engine.requests
+            assert app.state.service.controller.snapshot()["in_flight"] == 0
     asyncio.run(run())
 
 
@@ -211,34 +217,37 @@ def test_upstream_iterator_closes_before_slot_release(tmp_path, stream):
         engine = ClosingEngine()
         app = create_app(settings(tmp_path), client=engine)
         try:
-            await call(app, {"prompt": "x", "stream": stream})
-            assert closed_counts == [1]
-            assert app.state.service.controller.snapshot()["in_flight"] == 0
+            async with app.router.lifespan_context(app):
+                await call(app, {"prompt": "x", "stream": stream})
+                assert closed_counts == [1]
+                assert app.state.service.controller.snapshot()["in_flight"] == 0
         finally:
             await engine.iterator.aclose()
     asyncio.run(run())
 
 
 
-def test_reconciliation_cancellation_does_not_release_a_slot_twice(tmp_path):
-    """Remove pending ownership after release despite cancellation during reconciliation.
+def test_recovery_cancellation_does_not_release_a_slot_twice(tmp_path):
+    """Complete confirmed release when cancellation interrupts the recovery worker.
 
-    Flow: Pending slot supplied → Release blocked → Readiness cancelled → Release completes → Check empty ownership
+    Flow: Pending abort confirmed → Slot release blocks → Worker is cancelled → Release resumes → Ownership is removed once
     """
     async def run():
-        """Interrupt readiness while its confirmed slot release remains blocked.
+        """Cancel the worker during a protected admission release.
 
-        Flow: Slot acquired → Pending session stored → Release blocked → Cancel readiness → Resume release → Check later readiness
+        Flow: Slot acquired → Entry registered → Confirmation starts release → Worker cancelled → Release resumes → Worker stops
         """
-        from types import SimpleNamespace
         from inference.client import RequestHandle
         from inference.request import InferenceRequest
         engine = FakeEngine()
-        state = create_app(settings(tmp_path), client=engine).state.service
+        cfg = settings(tmp_path)
+        cfg.recovery = RecoveryPolicy(initial_delay_s=0.001)
+        app = create_app(cfg, client=engine)
+        state = app.state.service
         slot = state.controller.slot(token_cost=1)
         await slot.__aenter__()
         handle = RequestHandle(InferenceRequest(prompt="x"), engine, sent=True)
-        state.pending[handle.request.request_id] = SimpleNamespace(slot=slot, handle=handle)
+        handle.control_instance_id = engine.instance_id
         entered, resume = asyncio.Event(), asyncio.Event()
         release = state.controller._release
 
@@ -252,13 +261,17 @@ def test_reconciliation_cancellation_does_not_release_a_slot_twice(tmp_path):
             await release(token_cost)
 
         state.controller._release = blocked_release
-        task = asyncio.create_task(state.ready())
-        await asyncio.wait_for(entered.wait(), timeout=1)
-        task.cancel()
-        await asyncio.sleep(0)
-        resume.set()
-        await asyncio.gather(task, return_exceptions=True)
-        assert state.pending == {}
-        assert state.controller.snapshot()["in_flight"] == 0
-        assert await state.ready() is True
+        async with app.router.lifespan_context(app):
+            engine.confirmed = True
+            state.recovery.add(handle, slot, reserved_tokens=1)
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert state.recovery._task is not None
+            state.recovery._task.cancel()
+            await asyncio.sleep(0)
+            resume.set()
+            deadline = asyncio.get_running_loop().time() + 1
+            while state.recovery.snapshot()["pending"] and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.001)
+            assert state.recovery.snapshot()["pending"] == 0
+            assert state.controller.snapshot()["in_flight"] == 0
     asyncio.run(run())

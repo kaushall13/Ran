@@ -12,7 +12,7 @@ import json
 import httpx
 import pytest
 
-from inference.client import BackendInputError, EngineClient, RequestHandle
+from inference.client import BackendError, BackendInputError, EngineClient, RequestHandle
 from inference.request import InferenceRequest
 from tests.test_api import settings
 
@@ -42,7 +42,9 @@ def test_ready_requires_model_and_control_identity(tmp_path):
                 return httpx.Response(200)
             if request.url.path == "/v1/models":
                 return httpx.Response(200, json={"data": [{"id": model}]})
-            return httpx.Response(200 if adapter else 404, json={"protocol": 1, "runtime": cfg.runtime})
+            return httpx.Response(200 if adapter else 404,
+                                  json={"protocol": 2, "runtime": cfg.runtime,
+                                        "instance_id": "a" * 32})
 
         client = EngineClient(cfg, transport=httpx.MockTransport(respond))
         await client.open()
@@ -67,16 +69,26 @@ def test_engine_input_error_and_unconfirmed_abort(tmp_path):
         Flow: Controlled client opened → Generation requested → BackendInputError checked → Response
         closure checked → Abort confirmation checked → Client closed
         """
+        cfg = settings(tmp_path)
         async def respond(request):
             """Reject generation input and decline abort confirmation.
 
             Flow: Request path checked → Input rejection or unconfirmed abort response returned
             """
+            if request.url.path == "/health":
+                return httpx.Response(200)
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": cfg.model["served_model_name"]}]})
+            if request.url.path == "/_control/info":
+                return httpx.Response(200, json={"protocol": 2, "runtime": cfg.runtime,
+                                                  "instance_id": "a" * 32})
             if request.url.path == "/v1/completions":
                 return httpx.Response(400, json={"error": "prompt exceeds context"})
-            return httpx.Response(200, json={"confirmed": False})
+            return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                              "instance_id": "a" * 32,
+                                              "request_id": "0" * 32, "confirmed": False})
 
-        client = EngineClient(settings(tmp_path), transport=httpx.MockTransport(respond))
+        client = EngineClient(cfg, transport=httpx.MockTransport(respond))
         await client.open()
         handle = RequestHandle(InferenceRequest(prompt="x"), client)
         with pytest.raises(BackendInputError):
@@ -139,12 +151,141 @@ def test_ready_rejects_malformed_identity(tmp_path, endpoint, payload):
                 return httpx.Response(200)
             if request.url.path == "/v1/models":
                 return httpx.Response(200, json={"data": [{"id": cfg.model["served_model_name"]}]})
-            return httpx.Response(200, json={"protocol": 1, "runtime": cfg.runtime})
+            return httpx.Response(200, json={"protocol": 2, "runtime": cfg.runtime,
+                                              "instance_id": "a" * 32})
 
         client = EngineClient(cfg, transport=httpx.MockTransport(respond))
         await client.open()
         try:
             assert await client.ready() is False
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_ready_rejects_control_adapter_replacement(tmp_path):
+    """Keep the first adapter identity bound for the open client lifecycle.
+
+    Flow: Client binds adapter A → Adapter B replaces it → Readiness rejects replacement → Old identity remains bound
+    """
+    async def run():
+        """Change the controlled adapter identity after the first successful check.
+
+        Flow: Client opens → Adapter A accepted → Adapter B returned → Readiness fails → Client closes
+        """
+        cfg = settings(tmp_path)
+        instance = "a" * 32
+
+        async def respond(request):
+            """Return the selected adapter identity and valid model responses.
+
+            Flow: Request path read → Health, model, or control data selected → Response returned
+            """
+            if request.url.path == "/health":
+                return httpx.Response(200)
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": cfg.model["served_model_name"]}]})
+            return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                              "instance_id": instance})
+
+        client = EngineClient(cfg, transport=httpx.MockTransport(respond))
+        await client.open()
+        try:
+            assert await client.ready()
+            instance = "b" * 32
+            assert not await client.ready()
+            assert client._control_instance_id == "a" * 32
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_cancel_uses_one_deadline_for_response_close_and_abort(tmp_path):
+    """Continue abort confirmation after a bounded response close consumes its allowance.
+
+    Flow: Hanging response close supplied → Cleanup deadline starts → Close allowance expires → Matching abort is confirmed within remaining time
+    """
+    async def run():
+        """Bound transport closure and inspect the matching abort request.
+
+        Flow: Client opens → Handle with hanging response created → Cancel runs → Abort body and total time checked → Client closes
+        """
+        cfg = settings(tmp_path)
+        cfg.cleanup_timeout_s = 0.1
+        calls = []
+
+        class HangingClose(httpx.AsyncByteStream):
+            """Hold response closure until its timeout cancels the operation.
+
+            Flow: Close requested → Wait forever → Cleanup timeout cancels close
+            """
+            async def aclose(self):
+                """Wait for cancellation from the bounded close operation.
+
+                Flow: Close starts → Wait on unset event → Timeout cancels wait
+                """
+                await asyncio.Event().wait()
+
+        async def respond(request):
+            """Return matching protocol-2 confirmation for the request identity.
+
+            Flow: Abort body read → Identity fields echoed → Confirmation returned
+            """
+            calls.append((request.url.path, json.loads(request.read())))
+            data = calls[-1][1]
+            return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                              "instance_id": data["instance_id"],
+                                              "request_id": data["request_id"], "confirmed": True})
+
+        client = EngineClient(cfg, transport=httpx.MockTransport(respond))
+        await client.open()
+        try:
+            handle = RequestHandle(InferenceRequest(prompt="x"), client,
+                                   response=httpx.Response(200, stream=HangingClose()),
+                                   sent=True, control_instance_id="a" * 32)
+            started = asyncio.get_running_loop().time()
+            assert await client.cancel(handle)
+            elapsed = asyncio.get_running_loop().time() - started
+            assert elapsed < cfg.cleanup_timeout_s
+            assert calls[0][0] == "/_control/abort"
+            assert calls[0][1]["instance_id"] == "a" * 32
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_open_request_bounds_lazy_readiness_by_request_budget(tmp_path):
+    """Apply the request budget to readiness when the client has no bound adapter.
+
+    Flow: Client opens without adapter identity → Health response stalls → Request budget expires → Generation is not sent
+    """
+    async def run():
+        """Delay readiness and check that generation does not start after the deadline.
+
+        Flow: Controlled readiness delay configured → Request starts → Budget expires → Elapsed time and sent paths checked → Client closes
+        """
+        cfg = settings(tmp_path)
+        paths = []
+
+        async def respond(request):
+            """Delay the first readiness response and record requested routes.
+
+            Flow: Request path recorded → Health waits → Other route gets a valid response
+            """
+            paths.append(request.url.path)
+            if request.url.path == "/health":
+                await asyncio.sleep(0.2)
+                return httpx.Response(200)
+            return httpx.Response(200, json={"data": [{"id": cfg.model["served_model_name"]}]})
+
+        client = EngineClient(cfg, transport=httpx.MockTransport(respond))
+        await client.open()
+        started = asyncio.get_running_loop().time()
+        try:
+            with pytest.raises(BackendError, match="budget expired"):
+                await client.open_request(InferenceRequest(prompt="x"), 0.02)
+            assert asyncio.get_running_loop().time() - started < 0.1
+            assert "/v1/completions" not in paths
         finally:
             await client.close()
     asyncio.run(run())
@@ -174,7 +315,8 @@ def test_cancel_requires_structured_confirmation(tmp_path, payload):
         client = EngineClient(settings(tmp_path), transport=httpx.MockTransport(respond))
         await client.open()
         try:
-            handle = RequestHandle(InferenceRequest(prompt="x"), client, sent=True)
+            handle = RequestHandle(InferenceRequest(prompt="x"), client, sent=True,
+                                   control_instance_id="a" * 32)
             assert await client.cancel(handle) is False
         finally:
             await client.close()
@@ -211,13 +353,17 @@ def test_cancel_submits_abort_after_transport_close_error(tmp_path):
             Flow: Abort received → Store path → Return confirmation
             """
             calls.append(request.url.path)
-            return httpx.Response(200, json={"confirmed": True})
+            data = json.loads(request.read())
+            return httpx.Response(200, json={"protocol": 2, "runtime": "vllm",
+                                              "instance_id": "a" * 32,
+                                              "request_id": data["request_id"], "confirmed": True})
 
         client = EngineClient(settings(tmp_path), transport=httpx.MockTransport(respond))
         await client.open()
         try:
             handle = RequestHandle(InferenceRequest(prompt="x"), client,
-                                   response=httpx.Response(200, stream=BrokenClose()), sent=True)
+                                   response=httpx.Response(200, stream=BrokenClose()), sent=True,
+                                   control_instance_id="a" * 32)
             assert await client.cancel(handle) is True
             assert calls == ["/_control/abort"]
         finally:
