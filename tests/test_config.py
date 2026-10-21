@@ -7,7 +7,7 @@ commands → Check request data copies
 """
 import pytest
 
-from inference.config import load_service_config, validate_service_config
+from inference.config import ServiceConfig, load_service_config, validate_service_config
 from inference.recovery import RecoveryPolicy
 from inference.request import InferenceRequest
 from runtimes.vllm.serve import build_server_command
@@ -61,6 +61,29 @@ def test_tokenization_timeout_and_default_token_budget():
     cfg.tokenization_timeout_s = float("inf")
     with pytest.raises(ValueError, match="tokenization_timeout_s"):
         validate_service_config(cfg)
+
+
+def test_send_stall_setting_is_loaded_and_checked(tmp_path):
+    """Load the response write limit and reject unsafe values.
+
+    Flow: Both service settings loaded → Default checked → Invalid limits supplied → Rejections checked
+    """
+    for path in ("configs/service.yaml", "configs/service.sglang.yaml"):
+        cfg = load_service_config(path)
+        assert cfg.send_stall_s == 2.0
+        cfg.send_stall_s = 0
+        with pytest.raises(ValueError, match="send_stall_s"):
+            validate_service_config(cfg)
+    cfg = load_service_config("configs/service.yaml")
+    for value in (True, float("inf"), float("nan"), -1, "2"):
+        cfg.send_stall_s = value
+        with pytest.raises(ValueError, match="send_stall_s"):
+            validate_service_config(cfg)
+    cfg.send_stall_s = 2.0
+    legacy = ServiceConfig("vllm", {}, "http://127.0.0.1:8001/v1", "127.0.0.1",
+                           8000, 1, cfg.admission, cfg.timeouts, 512, 262144, 5.0,
+                           tmp_path / "requests.jsonl", 5.0, 2.0, cfg.recovery)
+    assert legacy.send_stall_s == 2.0
 
 
 def test_sglang_prompt_limit_matches_backend_input_limit():

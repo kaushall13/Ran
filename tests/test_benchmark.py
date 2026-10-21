@@ -84,6 +84,54 @@ def test_complete_stream_run_and_unique_artifacts(tmp_path, monkeypatch):
     assert (first / "samples.jsonl").exists()
 
 
+def test_gateway_join_keeps_server_delivery_fields(tmp_path, monkeypatch):
+    """Join delivery measurements by the benchmark request identity.
+
+    Flow: Gateway request arrives → Matching service record written → Benchmark run completes → Delivery fields checked
+    """
+    from telemetry.metrics import record_outcome
+
+    service = settings(tmp_path)
+    monkeypatch.setattr("benchmark.runner.load_service_config", lambda _: service)
+    monkeypatch.setattr("benchmark.runner.capture_environment", lambda *args: {"python": "test"})
+    monkeypatch.setattr("benchmark.runner.capture_model_revision", lambda *args: {"revision": "test"})
+
+    async def samples(stop, interval_s, *, on_sample=None):
+        """Return no hardware samples for the controlled runner.
+
+        Flow: Sampler starts → Wait for stop → Return an empty sample list
+        """
+        await stop.wait()
+        return []
+
+    async def respond(request):
+        """Write one matching service record and return a complete stream.
+
+        Flow: Benchmark request received → Read identity headers → Write delivery record → Return stream
+        """
+        if request.url.path == "/generate":
+            record_outcome(service.telemetry_path, {
+                "run_id": request.headers["x-benchmark-run-id"],
+                "client_request_id": request.headers["x-benchmark-request-id"],
+                "outcome": "completed", "requested_outcome": "completed",
+                "max_send_ms": 4.5, "response_started": True,
+                "response_completed": True,
+            })
+            return httpx.Response(200, stream=TextStream())
+        return httpx.Response(200, json={"active": {}, "runtime": "vllm", "engine_version": "test"})
+
+    monkeypatch.setattr("benchmark.runner.sample_during_run", samples)
+    cfg = controls(tmp_path)
+    cfg["warmup_requests"] = 0
+    cfg["max_requests"] = 1
+    directory = asyncio.run(run_experiment(cfg, transport=httpx.MockTransport(respond)))
+    row = json.loads((directory / "requests.jsonl").read_text().splitlines()[0])
+    assert row["max_send_ms"] == 4.5
+    assert row["response_started"] is True
+    assert row["response_completed"] is True
+    assert row["outcome"] == "completed"
+
+
 @pytest.mark.parametrize("changes", [{"duration_s": True}, {"concurrency": 0},
     {"rate_rps": float("nan")}, {"sample_interval_s": 0.01}, {"base_url": "https://example.com"},
     {"thresholds": {"max_error_fraction": 2}}, {"unknown": 1}])

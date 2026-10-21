@@ -24,6 +24,7 @@ request:
   max_body_bytes: 262144
   max_upload_s: 5.0
   tokenization_timeout_s: 2.0
+  send_stall_s: 2.0
 recovery:
   max_retries: 5
   initial_delay_s: 0.25

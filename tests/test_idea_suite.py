@@ -137,6 +137,10 @@ def test_successful_suite_and_comparison(controlled, tmp_path):
     assert data["settings"]["recovery"] == {
         "max_retries": 5, "initial_delay_s": 0.25, "max_delay_s": 4.0,
     }
+    assert data["settings"]["request"]["send_stall_s"] == 2.0
+    delivery = data["runs"][0]["metrics"]["delivery"]
+    assert delivery["known_requests"] == 0
+    assert delivery["max_send_ms"]["p50"] is None
     assert data["aggregate"]["sequential"]["metrics.total_ms.p50"]["known_repeats"] == 2
     assert "p10/p50/p90" in (directory / "report.md").read_text()
     assert "| sequential | arithmetic | 2 |" in (directory / "report.md").read_text()
@@ -198,6 +202,28 @@ def test_failures_and_unknown_usage_stay_visible():
     assert summary["failed_total_ms"]["p50"] == 2
     assert summary["outcomes"]["counts"] == {"completed": 1, "queue_full": 1}
     assert summary["completion_tokens"]["sum"] is None
+
+
+def test_delivery_summary_keeps_failed_writes_and_unknowns_separate():
+    """Summarize known delivery attempts without counting missing values as zero.
+
+    Flow: Completed, failed, and unknown rows supplied → Delivery coverage summarized → Durations and outcomes checked
+    """
+    result = summarize_rows([
+        {"outcome": "completed", "max_send_ms": 4.0,
+         "response_started": True, "response_completed": True},
+        {"outcome": "abort_unconfirmed", "requested_outcome": "slow_consumer",
+         "max_send_ms": 12.0, "response_started": True, "response_completed": False},
+        {"outcome": "queue_full"},
+    ])
+    delivery = result["delivery"]
+    assert delivery["known_requests"] == 2
+    assert delivery["measured_requests"] == 3
+    assert delivery["max_send_ms"]["n"] == 2
+    assert delivery["failed_max_send_ms"]["p50"] == 12.0
+    assert delivery["response_started"] == 2
+    assert delivery["response_completed"] == 1
+    assert delivery["slow_consumer"] == 1
 
 
 def test_cancelled_suite_keeps_evidence_and_cancellation(controlled, tmp_path, monkeypatch):

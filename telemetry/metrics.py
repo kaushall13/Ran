@@ -2,8 +2,8 @@
 
 JSON means JavaScript Object Notation. JSONL stores one JSON record per line.
 HTTP means Hypertext Transfer Protocol.
-Request schema version 4 adds admission token counts and tokenization time.
-Accept request schema versions 2 and 3 without rewriting saved records.
+Request schema version 5 adds guarded response delivery measurements.
+Accept request schema versions 2, 3, and 4 without rewriting saved records.
 Keep unknown measurements as null values. Serialize file writes with a thread lock.
 Reject nonfinite measurements before writing a record.
 
@@ -24,7 +24,7 @@ _RECOVERY_EVENTS = {"retry_failed", "recovered", "exhausted", "shutdown_unresolv
 
 @dataclass
 class RequestRecord:
-    """Store identities, timing boundaries, token counts, and the final request outcome.
+    """Store identities, timing boundaries, delivery state, token counts, and the final outcome.
 
     Unknown fields remain null. Stream chunk gaps do not represent exact token gaps.
 
@@ -32,7 +32,7 @@ class RequestRecord:
     request record → Writer or summary reads fields
     """
 
-    schema_version: int = 4
+    schema_version: int = 5
     record_kind: str = "benchmark"
     run_id: str | None = None
     case_id: str | None = None
@@ -82,22 +82,30 @@ class RequestRecord:
     vram_mb: float | None = None
     gpu_util: float | None = None
     throughput_tps: float | None = None
+    max_send_ms: float | None = None
+    response_started: bool | None = None
+    response_completed: bool | None = None
 
     def __post_init__(self) -> None:
         """Reject invalid schema labels, counts, flags, and numeric measurements.
 
-        Flow: Stored fields read → Check schema labels and flags → Check token counts → Check
-        finite timing values → Copy and check chunk gaps
+        Flow: Stored fields read → Check schema, delivery flags, and token counts → Check finite timing values → Copy and check chunk gaps
         If a field fails: Raise ValueError
         """
-        if type(self.schema_version) is not int or self.schema_version not in (2, 3, 4):
-            raise ValueError("schema_version must be 2, 3, or 4")
+        if type(self.schema_version) is not int or self.schema_version not in (2, 3, 4, 5):
+            raise ValueError("schema_version must be 2, 3, 4, or 5")
         if self.record_kind not in ("benchmark", "service"):
             raise ValueError("record_kind must be benchmark or service")
         if type(self.warmup) is not bool:
             raise ValueError("warmup must be a boolean")
         if self.abort_confirmed is not None and type(self.abort_confirmed) is not bool:
             raise ValueError("abort_confirmed must be a boolean or null")
+        for name in ("response_started", "response_completed"):
+            value = getattr(self, name)
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"{name} must be a boolean or null")
+        if self.response_completed is True and self.response_started is not True:
+            raise ValueError("response_completed requires response_started")
         if self.status_code is not None and (type(self.status_code) is not int
                                             or not 100 <= self.status_code <= 599):
             raise ValueError("status_code must be an HTTP status or null")
@@ -119,6 +127,7 @@ class RequestRecord:
             "finished_monotonic_s", "deadline_monotonic_s", "total_ms", "upload_ms", "tokenization_ms", "first_output_ms",
             "queue_wait_ms", "upstream_ms", "engine_ttft_ms", "engine_tpot_ms",
             "late_send_ms", "ttft_ms", "tpot_ms", "vram_mb", "gpu_util", "throughput_tps",
+            "max_send_ms",
         ):
             _check_measurement(getattr(self, name), name)
         if (self.admission_count_method is not None

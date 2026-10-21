@@ -1,11 +1,11 @@
-"""Repeat ten fixed prompt cases and compare saved benchmark suites.
+"""Repeat ten fixed prompt cases and compare performance and delivery evidence.
 
 JSON means JavaScript Object Notation. GPU means graphics processing unit.
 Percentiles describe observed samples. Three repeats do not establish statistical significance.
 Stream chunk gaps do not measure exact token gaps. Output limits do not guarantee output length.
 The engine cache remains warm between profiles and repeats. This suite does not isolate cache reuse.
 Each suite saves the recovery policy with its measurement settings.
-Flow: Check fixed cases and profiles → Run each repeat → Save settings and partial evidence → Compare compatible inputs → Save report
+Flow: Check fixed cases and profiles → Run each repeat → Summarize delivery separately → Save evidence → Compare compatible inputs → Save report
 """
 from __future__ import annotations
 
@@ -94,9 +94,9 @@ def load_suite(source: str | Path | dict) -> dict:
 
 
 def summarize_rows(rows: list[dict]) -> dict:
-    """Keep completion timing separate from failures and missing measurements.
+    """Keep completion timing, response delivery, failures, and missing measurements separate.
 
-    Flow: Records supplied → Count outcomes → Separate timing outcomes → Compare admission and actual counts → Return coverage and values
+    Flow: Records supplied → Count outcomes → Summarize delivery fields → Separate timing outcomes → Compare admission and actual counts → Return coverage and values
     """
     measured = [row for row in rows if not row.get("warmup")]
     successful = [row for row in measured if row.get("outcome") == "completed"]
@@ -113,6 +113,20 @@ def summarize_rows(rows: list[dict]) -> dict:
         (row.get("tokenization_ms") for row in successful_counts), QUANTILES)
     result["chunk_gaps_ms"] = latency_summary((gap for row in successful for gap in row.get("chunk_gaps_ms", [])), QUANTILES)
     result["failed_total_ms"] = latency_summary((row.get("total_ms") for row in measured if row.get("outcome") != "completed"), QUANTILES)
+    delivery_rows = [row for row in measured if any(row.get(name) is not None for name in
+                     ("max_send_ms", "response_started", "response_completed"))]
+    failed_delivery_rows = [row for row in delivery_rows if row.get("response_completed") is False]
+    result["delivery"] = {
+        "measured_requests": len(measured),
+        "known_requests": len(delivery_rows),
+        "max_send_ms": latency_summary((row.get("max_send_ms") for row in measured), QUANTILES),
+        "failed_max_send_ms": latency_summary((row.get("max_send_ms") for row in failed_delivery_rows), QUANTILES),
+        "response_started": sum(row.get("response_started") is True for row in measured),
+        "response_completed": sum(row.get("response_completed") is True for row in measured),
+        "incomplete_responses": len(failed_delivery_rows),
+        "slow_consumer": sum(row.get("requested_outcome") == "slow_consumer"
+                              or row.get("outcome") == "slow_consumer" for row in measured),
+    }
     result["tokenization_coverage"] = {
         "attempted": len(count_attempts),
         "counted": len(successful_counts),
@@ -285,9 +299,9 @@ def numeric_and_text_leaves(value: dict, prefix: str = "") -> dict:
 
 
 def save_suite(directory: Path, data: dict) -> None:
-    """Save suite progress and a readable report after each completed run.
+    """Save suite progress and a report with performance and delivery fields.
 
-    Flow: Encode finite suite data → Replace progress file → Write report with timings, counts, and limits
+    Flow: Encode finite suite data → Replace progress file → Write performance and delivery tables with counts and limits
     """
     data["aggregate"] = aggregate_runs(data["runs"])
     temporary = directory / "suite.json.tmp"
@@ -308,6 +322,17 @@ def save_suite(directory: Path, data: dict) -> None:
         timings = [" / ".join(display(metrics[name].get(f"p{q}")) for q in QUANTILES) for name in ("total_ms", "first_output_ms")]
         counts = metrics["outcomes"]
         lines.append(f"| {run['profile']} | {run['repeat']} | {counts['completed']} / {counts['n']} | {display(rate.get('requests_per_s'))} | {display(rate.get('output_tokens_per_s'))} | {timings[0]} | {timings[1]} |")
+    lines += ["", "## Response delivery", "",
+              "Delivery values come from service records joined by run and request identity.",
+              "The write duration includes cancellation settlement when a write fails.",
+              "Unknown values remain null. A successful terminal write does not prove client receipt.", "",
+              "| Profile | Repeat | Known / measured | Starts | Terminal writes | Incomplete | Slow-consumer outcomes | Write p10/p50/p90 ms | Failed-write p10/p50/p90 ms |",
+              "|---|---:|---:|---:|---:|---:|---:|---|---|"]
+    for run in data["runs"]:
+        delivery = run["metrics"]["delivery"]
+        timing = " / ".join(display(delivery["max_send_ms"].get(f"p{q}")) for q in QUANTILES)
+        failed_timing = " / ".join(display(delivery["failed_max_send_ms"].get(f"p{q}")) for q in QUANTILES)
+        lines.append(f"| {run['profile']} | {run['repeat']} | {delivery['known_requests']} / {delivery['measured_requests']} | {delivery['response_started']} | {delivery['response_completed']} | {delivery['incomplete_responses']} | {delivery['slow_consumer']} | {timing} | {failed_timing} |")
     lines += ["", "## Token admission evidence", "",
               "Tokenization time includes the native count call and its local connection wait.",
               "Admission counts describe the admission decision. Actual token usage describes generation.",
@@ -385,15 +410,18 @@ def display(value: float | None) -> str:
 
 
 async def protection_checks(directory: Path, service_config: str) -> dict:
-    """Run live behavior checks separately from performance profiles.
+    """Run real transport and engine behavior checks separately from performance profiles.
 
     HTTP means Hypertext Transfer Protocol. Timeout responses do not prove engine cancellation.
-    Flow: Run existing live checks → Probe delayed and oversized uploads → Save behavior evidence and coverage limits
+    Flow: Run controlled and socket checks → Run selected live engine checks → Probe uploads → Save behavior evidence
     """
     service = load_service_config(service_config)
     env = {**os.environ, "RUN_LIVE_SERVICE": "1", "LIVE_SERVICE_CONFIG": service_config,
            "LIVE_SERVICE_URL": f"http://{service.host}:{service.port}", "LIVE_ENGINE_URL": service.base_url.removesuffix("/v1")}
-    command = [sys.executable, "-m", "pytest", "-q", "tests/test_live_service.py"]
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+               "--basetemp", str(directory / "live-test-artifacts"), "tests/test_live_service.py",
+               "tests/test_token_admission_live.py", "tests/test_recovery_live.py",
+               "tests/test_slow_consumer_live.py"]
     with (directory / "protection-live.log").open("wb") as log:
         process = await asyncio.create_subprocess_exec(*command, cwd=ROOT, env=env, stdout=log, stderr=log)
         try:
@@ -402,10 +430,33 @@ async def protection_checks(directory: Path, service_config: str) -> dict:
             process.kill()
             await process.wait()
             raise
-    result = {"live_tests_returncode": process.returncode, "log": str(directory / "protection-live.log"),
-              "slow_reader_backpressure": "not_exercised; requires confirmed socket send stall",
-              "uncertain_abort_retries": "not_exercised; requires engine-control fault injection",
-              "intake_saturation": "not_exercised; covered by separate intake validation tests"}
+    socket_command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                      "--basetemp", str(directory / "socket-test-artifacts"),
+                      "tests/test_slow_consumer_transport.py"]
+    with (directory / "protection-transport.log").open("wb") as log:
+        socket_process = await asyncio.create_subprocess_exec(*socket_command, cwd=ROOT,
+            env=env, stdout=log, stderr=log)
+        try:
+            await asyncio.wait_for(socket_process.wait(), 45)
+        except BaseException:
+            socket_process.kill()
+            await socket_process.wait()
+            raise
+    result = {
+        "live_tests_returncode": process.returncode,
+        "live_log": str(directory / "protection-live.log"),
+        "slow_reader_backpressure": {
+            "status": "passed" if socket_process.returncode == 0 else "failed",
+            "returncode": socket_process.returncode,
+            "log": str(directory / "protection-transport.log"),
+            "evidence": "The test observed Uvicorn FlowControl.drain while writes were paused.",
+        },
+        "uncertain_abort_retries": {
+            "status": "passed" if process.returncode == 0 else "failed",
+            "log": str(directory / "protection-live.log"),
+        },
+        "intake_saturation": "covered by controlled intake tests",
+    }
 
     result["upload_timeout"] = await incomplete_upload(service.host, service.port, service.max_upload_s + 15)
     body = json.dumps({"prompt": "\u6771" * (service.max_body_bytes // 6 + 1), "max_tokens": 8}, ensure_ascii=True).encode()
@@ -432,7 +483,8 @@ async def protection_checks(directory: Path, service_config: str) -> dict:
                                     and recovery.get("registration_failures") == 0
                                     and recovery.get("retained_tokens") == 0
                                     and all(admission.get(name) == 0 for name in ("in_flight", "queued", "intake_in_flight")))
-    result["passed"] = (process.returncode == 0 and result["confirmed_idle"]
+    result["passed"] = (process.returncode == 0 and socket_process.returncode == 0
+                        and result["confirmed_idle"]
                         and all(result[name]["passed"] for name in ("upload_timeout", "body_too_large")))
     return result
 
@@ -494,7 +546,8 @@ async def run_suite(source: str | Path | dict, *, label: str, service_config: st
             "settings": {"runtime": service.runtime, "engine": service.model, "admission": asdict(service.admission),
                          "timeouts": asdict(service.timeouts), "request": {"max_output_tokens": service.max_output_tokens,
                          "max_body_bytes": service.max_body_bytes, "max_upload_s": service.max_upload_s,
-                         "tokenization_timeout_s": service.tokenization_timeout_s},
+                         "tokenization_timeout_s": service.tokenization_timeout_s,
+                         "send_stall_s": service.send_stall_s},
                          "cleanup_timeout_s": service.cleanup_timeout_s,
                          "recovery": asdict(service.recovery)},
             "identity": None, "runs": [], "protection": {"status": "not_requested"}, "comparison": None}

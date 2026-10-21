@@ -1,11 +1,11 @@
-"""Measure one engine or gateway through streamed requests.
+"""Measure one engine or gateway through streamed requests and join delivery telemetry.
 
 HTTP means Hypertext Transfer Protocol. GPU means graphics processing unit.
 Keep client clocks separate from service clocks. Record chunk gaps without token timing claims.
 Save warmup, request records, hardware samples, and a manifest under one unique run identity.
 
 Flow: Check configuration → Build workload → Capture environment → Warm up → Start sampling →
-Run bounded load → Drain requests → Stop sampling → Save records and summary
+Run bounded load → Drain requests → Join service delivery fields → Stop sampling → Save records and summary
 """
 from __future__ import annotations
 
@@ -330,9 +330,9 @@ def write_run(directory: Path, records: list, samples: list, manifest: dict, res
 
 
 async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
-    """Measure bounded load and save a reproducible run.
+    """Measure bounded load and save client and service delivery measurements.
 
-    Flow: Check controls → Create run directory → Capture inputs → Warm up → Sample hardware → Run load → Drain work → Join service intake data → Save artifacts → Return directory
+    Flow: Check controls → Create run directory → Capture inputs → Warm up → Sample hardware → Run load → Drain work → Join service delivery fields → Save artifacts → Return directory
     """
     cfg = load_experiment_config(source)
     identity = uuid.uuid4().hex
@@ -475,6 +475,9 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
                 row.body_bytes = server_row.get("body_bytes")
                 row.upload_ms = server_row.get("upload_ms")
                 row.abort_confirmed = server_row.get("abort_confirmed")
+                for name in ("max_send_ms", "response_started", "response_completed",
+                             "timeout_stage", "requested_outcome"):
+                    setattr(row, name, server_row.get(name))
                 for name in ("tokenization_ms", "admission_prompt_tokens", "admission_count_method",
                              "token_cost", "reserved_tokens"):
                     setattr(row, name, server_row.get(name))

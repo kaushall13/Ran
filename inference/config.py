@@ -1,10 +1,10 @@
-"""Read checked settings, request intake limits, and recovery limits for one model service.
+"""Read checked service, intake, response-write, and recovery settings for one model service.
 
 YAML means YAML Ain't Markup Language.
 Resolve file paths from the repository root. Permit one service worker and one backend.
 Keep engine settings in the selected runtime file.
 
-Flow: Service file selected → Resolve repository paths → Read service, request, recovery, and runtime settings →
+Flow: Service file selected → Resolve repository paths → Read service, request, response-write, recovery, and runtime settings →
 Build checked limits → Return ServiceConfig
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ def _initial_admission() -> ConcurrencyConfig:
 
 @dataclass
 class ServiceConfig:
-    """Store service addresses, request limits, admission limits, recovery limits, and model settings.
+    """Store service addresses, request and write limits, admission limits, recovery limits, and model settings.
 
     Flow: Caller supplies service and model settings → Store settings and defaults → Caller
     checks configuration → Settings select one backend
@@ -55,6 +55,7 @@ class ServiceConfig:
     cleanup_timeout_s: float = 5.0
     tokenization_timeout_s: float = 2.0
     recovery: RecoveryPolicy = field(default_factory=RecoveryPolicy)
+    send_stall_s: float = 2.0
 
     @classmethod
     def from_runtime(cls, model: dict[str, Any]) -> "ServiceConfig":
@@ -71,7 +72,7 @@ class ServiceConfig:
 def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
     """Reject invalid addresses, request limits, capacity settings, and worker counts.
 
-    Flow: Configuration received → Check runtime and addresses → Check request and body limits → Check model capacity → Check admission and timeout policies → Return configuration
+    Flow: Configuration received → Check runtime and addresses → Check request, body, and write limits → Check model capacity → Check admission and timeout policies → Return configuration
     If a setting fails: Setting check → Raise ValueError
     """
     if cfg.runtime not in ("vllm", "sglang") or cfg.model.get("runtime", cfg.runtime) != cfg.runtime:
@@ -98,6 +99,9 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
     if (type(cfg.tokenization_timeout_s) not in (int, float)
             or not math.isfinite(cfg.tokenization_timeout_s) or cfg.tokenization_timeout_s <= 0):
         raise ValueError("tokenization_timeout_s must be finite and positive")
+    if (type(cfg.send_stall_s) not in (int, float)
+            or not math.isfinite(cfg.send_stall_s) or cfg.send_stall_s <= 0):
+        raise ValueError("send_stall_s must be finite and positive")
     from runtimes.settings import check_engine_settings
     check_engine_settings(dict(cfg.model))
     if cfg.admission.max_tokens_in_flight is None:
@@ -118,7 +122,7 @@ def validate_service_config(cfg: ServiceConfig) -> ServiceConfig:
 def load_service_config(path: str | Path) -> ServiceConfig:
     """Read service and runtime files. Resolve their paths from the repository root.
 
-    Flow: Path received → Resolve service and runtime files → Read settings → Create request, admission, and timeout limits → Check and return configuration
+    Flow: Path received → Resolve service and runtime files → Read settings → Create request, admission, timeout, and write limits → Check and return configuration
     If file or settings fail: Read or check → Propagate error
     """
     source = Path(path)
@@ -148,4 +152,5 @@ def load_service_config(path: str | Path) -> ServiceConfig:
         cleanup_timeout_s=data.get("timeouts", {}).get("cleanup_timeout_s", 5.0),
         tokenization_timeout_s=request.get("tokenization_timeout_s", 2.0),
         recovery=RecoveryPolicy.from_dict(data.get("recovery", {})),
+        send_stall_s=request.get("send_stall_s", 2.0),
     ))

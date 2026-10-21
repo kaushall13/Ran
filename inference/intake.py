@@ -23,7 +23,7 @@ from typing import Any
 from fastapi.responses import JSONResponse
 
 from telemetry.metrics import record_outcome
-from .cancellation import ClientDisconnected
+from .cancellation import ClientDisconnected, send_with_limit
 from .concurrency import AdmissionController, finish_cleanup
 
 
@@ -57,6 +57,7 @@ class RequestContext:
     upload_ms: float | None = None
     timeout_stage: str | None = None
     recorded: bool = False
+    delivery_owned: bool = False
 
 
 class RequestIntakeMiddleware:
@@ -79,9 +80,9 @@ class RequestIntakeMiddleware:
         self.controller = controller
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        """Count received body bytes and replay a bounded body. Release intake after application cleanup.
+        """Bound body reads and unowned error writes. Release intake after application cleanup.
 
-        Flow: Check request path → Create context → Acquire intake permit → Set upload deadline → Read and replay body → Await application → Release permit
+        Flow: Check request path → Create context and bounded error sender → Acquire permit → Read and replay body → Await response owner → Release permit
         If the body is invalid, too large, incomplete, or disconnected: Record and return the applicable result
         """
 
@@ -106,9 +107,26 @@ class RequestIntakeMiddleware:
             warmup=headers.get(b"x-benchmark-warmup") == b"1",
         )
         scope.setdefault("state", {})["intake_context"] = context
+        error_deadline: float | None = None
+
+        async def send_error_bounded(message: dict) -> None:
+            """Limit unowned response writes to one shared error allowance.
+
+            Flow: ASGI response message arrives → Check response owner → Reuse one error deadline →
+            Send under the configured limit or propagate the send failure
+            """
+            nonlocal error_deadline
+            if context.delivery_owned:
+                await send(message)
+                return
+            allowance = min(1.0, self.cfg.send_stall_s)
+            if error_deadline is None:
+                error_deadline = time.monotonic() + allowance
+            await send_with_limit(send, message, deadline=error_deadline,
+                                  send_stall_s=allowance)
 
         if not self.controller.try_intake():
-            await self._reject(scope, send, context, 429, "intake_full",
+            await self._reject(scope, send_error_bounded, context, 429, "intake_full",
                                retry_after=self.cfg.admission.retry_after_s)
             return
 
@@ -116,27 +134,27 @@ class RequestIntakeMiddleware:
             encodings = [value.strip().lower() for name, value in scope["headers"]
                          if name.lower() == b"content-encoding"]
             if any(value not in (b"", b"identity") for value in encodings):
-                await self._reject(scope, send, context, 415, "unsupported_content_encoding")
+                await self._reject(scope, send_error_bounded, context, 415, "unsupported_content_encoding")
                 return
             total_deadline = context.arrival_time + self.cfg.timeouts.max_total_s
             upload_deadline = min(total_deadline, context.arrival_time + self.cfg.max_upload_s)
             try:
                 body = await _read_body(receive, context, self.cfg.max_body_bytes, upload_deadline)
             except BodyTooLarge:
-                await self._reject(scope, send, context, 413, "body_too_large")
+                await self._reject(scope, send_error_bounded, context, 413, "body_too_large")
                 return
             except UploadTimeout:
                 total_expired = time.monotonic() >= total_deadline
                 status, reason = (504, "execution_timeout") if total_expired else (408, "upload_timeout")
                 context.timeout_stage = "intake" if status == 504 else "upload"
-                await self._reject(scope, send, context, status, reason)
+                await self._reject(scope, send_error_bounded, context, status, reason)
                 return
             except ClientDisconnected:
-                await self._reject(scope, send, context, 499, "cancelled", write_response=False)
+                await self._reject(scope, send_error_bounded, context, 499, "cancelled", write_response=False)
                 return
 
             context.upload_ms = (time.monotonic() - context.arrival_time) * 1000.0
-            await self.app(scope, _replay_body(body, receive), send)
+            await self.app(scope, _replay_body(body, receive), send_error_bounded)
         except asyncio.CancelledError:
             await finish_cleanup(self._record(context, "cancelled", 499))
             raise
@@ -156,7 +174,7 @@ class RequestIntakeMiddleware:
     ) -> None:
         """Record one intake failure and send a small response when the connection is open.
 
-        Flow: Failure status and reason received → Store upload time → Append one final record → Send error response or return without writing
+        Flow: Failure status and reason received → Store upload time → Append one final record → Send through the shared bounded wrapper or return without writing
         """
 
         context.upload_ms = (time.monotonic() - context.arrival_time) * 1000.0
@@ -170,7 +188,7 @@ class RequestIntakeMiddleware:
         response = JSONResponse({"reason": reason, "request_id": context.request_id},
                                 status_code=status, headers=headers)
         try:
-            await asyncio.wait_for(response(scope, _empty_receive, send), timeout=1.0)
+            await response(scope, _empty_receive, send)
         except (OSError, TimeoutError):
             return
 

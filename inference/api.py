@@ -1,4 +1,4 @@
-"""Serve one model through bounded request intake and generation control.
+"""Serve one model through bounded intake, generation, and response delivery.
 
 HTTP means Hypertext Transfer Protocol. SSE means server-sent events.
 Limit body bytes and upload time before schema parsing. Start the request deadline at arrival.
@@ -6,7 +6,7 @@ Hold admission through stream delivery and engine cleanup. Record one final outc
 
 Flow: Read settings → Open both clients → Limit and read request body → Check request schema →
 Create deadline and session → Count prompt → Check token limits → Acquire admission → Check backend readiness → Open upstream response → Read events →
-Observe output and usage → Deliver text or events → Confirm cleanup → Release or retain slot → Record final outcome
+Observe output and usage → Guard each response write → Confirm cleanup → Release or retain slot → Record final outcome
 """
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException
 
 from telemetry.metrics import record_outcome
-from .cancellation import ClientDisconnected, cancel_and_wait, run_with_deadline, watch_disconnect
+from .cancellation import (ClientDisconnected, SendStallTimeout, cancel_and_wait,
+                           run_with_deadline, send_with_limit, watch_disconnect)
 from .client import (BackendError, BackendInputError, EngineClient, RequestHandle,
                      TokenizerUnavailable)
 from .concurrency import AdmissionController, AdmissionRejected, QueueTimeout, finish_cleanup
@@ -105,6 +106,57 @@ class RequestSession:
     token_cost: int | None = None
     reserved_tokens: int | None = None
     tokenization_ms: float | None = None
+    max_send_ms: float | None = None
+    response_started: bool | None = None
+    response_completed: bool | None = None
+    delivery_failed: bool = False
+
+    def begin_delivery(self) -> None:
+        """Claim response delivery and initialize its completion flags.
+
+        Flow: Response owner starts → Mark delivery ownership → Set response flags to false
+        """
+        self.response_started = False
+        self.response_completed = False
+        if self.intake_context is not None:
+            self.intake_context.delivery_owned = True
+
+    async def send_response(self, send: Any, message: dict, *,
+                            failure_write: bool = False) -> None:
+        """Send one response message under the request and send-stall limits.
+
+        Flow: Response message received → Select deadline and stall limit → Send and measure →
+        Update response flags or mark delivery failure
+        """
+        started = time.monotonic()
+        deadline = self.request.deadline
+        stall_s = self.service.cfg.send_stall_s
+        if failure_write:
+            stall_s = min(1.0, stall_s)
+            if deadline <= started:
+                deadline = started + 1.0
+        try:
+            await send_with_limit(send, message, deadline=deadline,
+                                  send_stall_s=stall_s, disconnect=self.disconnect)
+        except (ExecutionTimeout, SendStallTimeout):
+            self.delivery_failed = True
+            self.timeout_stage = "delivery"
+            raise
+        except OSError as error:
+            self.delivery_failed = True
+            raise ClientDisconnected from error
+        except BaseException:
+            self.delivery_failed = True
+            raise
+        else:
+            if message["type"] == "http.response.start":
+                self.response_started = True
+            if (message["type"] == "http.response.body"
+                    and not message.get("more_body", False)):
+                self.response_completed = True
+        finally:
+            duration_ms = (time.monotonic() - started) * 1000.0
+            self.max_send_ms = max(self.max_send_ms or 0.0, duration_ms)
 
     async def events(self):
         """Observe upstream text and usage without changing engine events.
@@ -173,7 +225,7 @@ class RequestSession:
     async def _finish(self, outcome: str) -> None:
         """Confirm engine cleanup before release. Register uncertain work for automatic recovery.
 
-        Flow: Outcome received → Confirm incomplete engine work → Release confirmed slot or register ownership → Block dispatch if registration fails → Stop disconnect watcher → Append one final record
+        Flow: Outcome received → Confirm incomplete engine work → Release confirmed slot or register ownership → Stop disconnect watcher → Append one record with delivery state
         If confirmation fails: Retain slot and token reservation → Record abort_unconfirmed
         """
         confirmed = True
@@ -214,6 +266,9 @@ class RequestSession:
             "body_bytes": self.body_bytes,
             "upload_ms": self.upload_ms,
             "timeout_stage": self.timeout_stage,
+            "max_send_ms": self.max_send_ms,
+            "response_started": self.response_started,
+            "response_completed": self.response_completed,
             "admission_prompt_tokens": self.admission_prompt_tokens,
             "admission_count_method": self.admission_count_method,
             "requested_output_tokens": self.requested_output_tokens,
@@ -277,7 +332,7 @@ class ServiceState:
 def _error(error: BaseException) -> tuple[int, str, dict[str, str]]:
     """Map known request failures to response status, reason, and retry headers.
 
-    Flow: Failure received → Check known failure type → Select status, outcome, and retry header
+    Flow: Failure received → Check known failure type → Select status, outcome, and retry header, including slow-consumer timeout
     → Return error mapping
     """
     if isinstance(error, AdmissionRejected):
@@ -286,6 +341,8 @@ def _error(error: BaseException) -> tuple[int, str, dict[str, str]]:
         return 504, "queue_timeout", {}
     if isinstance(error, ExecutionTimeout):
         return 504, "execution_timeout", {}
+    if isinstance(error, SendStallTimeout):
+        return 504, "slow_consumer", {}
     if isinstance(error, (ClientDisconnected, asyncio.CancelledError)):
         return 499, "cancelled", {}
     if isinstance(error, BackendInputError):
@@ -298,9 +355,9 @@ def _error(error: BaseException) -> tuple[int, str, dict[str, str]]:
 
 
 class ControlledStreamResponse(Response):
-    """Deliver events with deadline and disconnect control after upstream headers arrive.
+    """Deliver events with request, disconnect, and send-stall control.
 
-    Flow: Upstream response open → Send stream headers → Read and send events within deadline →
+    Flow: Upstream response open → Send guarded headers → Read and send one event at a time →
     Close generator → Finish session cleanup and record
     """
 
@@ -318,45 +375,95 @@ class ControlledStreamResponse(Response):
         self.session = session
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        """Send stream events under the original deadline. Record failures after headers as stream errors.
+        """Send stream events under request and write limits. Stop writes after a delivery failure.
 
         Flow: Send headers → Read next event under request control → Send event → End response at
         final marker → Close generator → Finish session
-        If stream fails after headers: Select outcome → Send error event when connected → Complete
-        session cleanup
+        If generation fails: Send one bounded error event when the transport remains usable →
+        Complete session cleanup
         """
         session = self.session
         outcome = "completed"
         events = None
+        delivery_error: BaseException | None = None
+        session.begin_delivery()
         try:
-            await run_with_deadline(send({"type": "http.response.start", "status": 200,
-                                         "headers": self.raw_headers}),
-                                    session.request.deadline, session.disconnect)
+            await session.send_response(send, {"type": "http.response.start", "status": 200,
+                                               "headers": self.raw_headers})
             events = session.events()
             while True:
                 try:
                     event = await run_with_deadline(anext(events), session.request.deadline, session.disconnect)
                 except StopAsyncIteration:
                     raise StreamError("engine ended without a final event") from None
-                await run_with_deadline(send({"type": "http.response.body", "body": encode_event(event),
-                                             "more_body": not event.done}), session.request.deadline, session.disconnect)
+                await session.send_response(send, {"type": "http.response.body",
+                    "body": encode_event(event), "more_body": not event.done})
                 if event.done:
                     break
         except (Exception, asyncio.CancelledError) as error:
             _, outcome, _ = _error(error)
-            if outcome != "cancelled":
+            if isinstance(error, ExecutionTimeout):
+                session.timeout_stage = "delivery" if session.delivery_failed else error.stage
+            if session.delivery_failed:
+                delivery_error = error
+            if outcome != "cancelled" and not session.delivery_failed:
                 try:
-                    await asyncio.wait_for(send({"type": "http.response.body",
+                    await session.send_response(send, {"type": "http.response.body",
                         "body": encode_event(StreamEvent({"reason": outcome}, "error")),
-                        "more_body": False}), timeout=1.0)
-                except (OSError, asyncio.TimeoutError):
-                    pass
+                        "more_body": False}, failure_write=True)
+                except (Exception, asyncio.CancelledError) as send_error:
+                    if session.delivery_failed:
+                        delivery_error = send_error
         finally:
             try:
                 if events is not None:
                     await finish_cleanup(events.aclose())
             finally:
                 await session.finish(outcome)
+        if delivery_error is not None:
+            raise delivery_error
+
+
+class ControlledJSONResponse(JSONResponse):
+    """Keep a completed request session through collected response delivery.
+
+    Flow: Response built → Session ownership transfers → Guard headers and body → Finish and
+    record after delivery or failure
+    """
+
+    def __init__(self, content: dict, session: RequestSession):
+        """Build the existing JSON response and retain its request session.
+
+        Flow: JSON payload and session received → Build standard JSON response → Store session
+        """
+        super().__init__(content, status_code=session.status_code or 200)
+        self.session = session
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        """Guard collected response writes and finish the request after delivery settles.
+
+        Flow: Response starts → Claim delivery → Guard headers and body → Finish session →
+        Propagate any delivery failure
+        """
+        session = self.session
+        outcome = "completed"
+        session.begin_delivery()
+        try:
+            async def guarded_send(message: dict) -> None:
+                """Send one response message through the owning request session.
+
+                Flow: Response message received → Apply session send limit → Return or raise failure
+                """
+                await session.send_response(send, message)
+
+            await super().__call__(scope, receive, guarded_send)
+        except (Exception, asyncio.CancelledError) as error:
+            _, outcome, _ = _error(error)
+            if isinstance(error, ExecutionTimeout):
+                session.timeout_stage = "delivery"
+            raise
+        finally:
+            await session.finish(outcome)
 
 
 class DisconnectedResponse(Response):
@@ -462,8 +569,8 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
     async def generate(req: GenRequest, request: Request) -> Response:
         """Check input, acquire admission, and execute within one deadline. Preserve ownership through cleanup.
 
-        Flow: Intake context received → Reuse its identity and arrival time → Set deadline → Check input and dispatch gate → Prepare token cost → Acquire both capacities → Run request → Return response
-        At completion or failure: Finish session unless stream response owns cleanup
+        Flow: Intake context received → Reuse identity and arrival time → Check input and dispatch gate → Prepare token cost → Acquire capacity → Run request → Transfer successful response ownership
+        At completion or failure: Finish the session unless a controlled response owns delivery
         If request fails: Map error → Return field, retry, or timeout response
         If caller disconnects: Return without transport writes
         """
@@ -482,6 +589,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
             body_bytes=None if context is None else context.body_bytes,
             upload_ms=None if context is None else context.upload_ms)
         outcome = "completed"
+        delivery_transferred = False
         try:
             check(envelope.deadline, "intake")
             if req.max_tokens > cfg.max_output_tokens:
@@ -531,12 +639,16 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
                                     envelope.deadline, session.disconnect)
             session.status_code = 200
             if req.stream:
-                return ControlledStreamResponse(session)
+                response = ControlledStreamResponse(session)
+                delivery_transferred = True
+                return response
             result = await run_with_deadline(collect_text(session.events()),
                                             envelope.deadline, session.disconnect)
-            return JSONResponse({**result, "request_id": envelope.request_id,
+            response = ControlledJSONResponse({**result, "request_id": envelope.request_id,
                 "prompt": req.prompt, "model": cfg.model["logical_name"], "runtime": cfg.runtime,
-                "served_model_name": cfg.model["served_model_name"]})
+                "served_model_name": cfg.model["served_model_name"]}, session)
+            delivery_transferred = True
+            return response
         except (Exception, asyncio.CancelledError) as error:
             status, outcome, headers = _error(error)
             session.status_code = status
@@ -552,7 +664,7 @@ def create_app(cfg: ServiceConfig | str = "configs/service.yaml", *, client: Any
             return JSONResponse(body,
                                 status_code=status, headers=headers)
         finally:
-            if not (req.stream and session.handle is not None and outcome == "completed"):
+            if not delivery_transferred:
                 await session.finish(outcome)
 
     return server

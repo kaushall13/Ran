@@ -75,7 +75,7 @@ def test_shared_record_defaults_and_chunk_ownership():
     assert RequestMetrics is RequestRecord
     assert TelemetryRecord is RequestRecord
     value = RequestRecord()
-    assert value.schema_version == 4
+    assert value.schema_version == 5
     assert value.outcome is None
     for name in ("total_ms", "ttft_ms", "tpot_ms", "tokens", "vram_mb", "gpu_util",
                  "throughput_tps", "completion_tokens", "engine_ttft_ms"):
@@ -126,7 +126,7 @@ def test_service_outcome_uses_shared_schema_and_preserves_null(tmp_path):
                           "finished_monotonic_s": 12.0, "abort_confirmed": None})
     row = json.loads(path.read_text())
     assert row["record_kind"] == "service"
-    assert row["schema_version"] == 4
+    assert row["schema_version"] == 5
     assert row["request_id"] == "one"
     assert row["total_ms"] is None
     assert row["completion_tokens"] is None
@@ -149,6 +149,22 @@ def test_old_records_remain_readable_and_token_fields_are_checked():
         RequestRecord(admission_prompt_tokens=5, requested_output_tokens=3, token_cost=7)
     with pytest.raises(ValueError, match="tokenization_ms"):
         RequestRecord(tokenization_ms=float("nan"))
+
+
+def test_delivery_record_validation():
+    """Check delivery fields, legacy nulls, and response flag consistency.
+
+    Flow: New delivery measurements supplied → Valid state checked → Missing legacy fields checked → Invalid values rejected
+    """
+    value = RequestRecord(max_send_ms=12.5, response_started=True,
+                          response_completed=True)
+    assert value.max_send_ms == 12.5
+    assert RequestRecord(schema_version=4).response_started is None
+    for fields in ({"max_send_ms": -1}, {"max_send_ms": float("inf")},
+                   {"response_started": 1}, {"response_completed": True},
+                   {"response_started": False, "response_completed": True}):
+        with pytest.raises(ValueError):
+            RequestRecord(**fields)
 
 
 def test_recovery_events_use_a_sibling_file_and_stay_out_of_request_summary(tmp_path):
