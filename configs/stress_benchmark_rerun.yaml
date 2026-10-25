@@ -1,0 +1,48 @@
+# Use a fresh output folder for the memory-attribution rerun.
+# Use this folder for the complete Idea 5 measurement campaign.
+# Keep the original folder for the stopped threshold pilot.
+version: 1
+runtime: vllm
+service_config: configs/service.yaml
+output_dir: results/idea-stress-rerun
+expected_sessions: 3
+seed: 5701
+sample_interval_s: 1.0
+host_sample_interval_s: 10.0
+process_sample_interval_s: 5.0
+health_sample_interval_s: 1.0
+request_timeout_s: 30.0
+max_outstanding: 16
+max_rate_rps: 10.0
+max_requests: 100000
+variant_count_per_case: 128
+cooldown:
+  minimum_gap_s: 900
+  temperature_c: 55.0
+  stable_s: 120
+  maximum_wait_s: 900
+safety:
+  max_temperature_c: 80.0
+  max_gpu_memory_fraction: 0.92
+  minimum_host_memory_mib: 2048
+  minimum_host_memory_fraction: 0.15
+  max_swap_growth_mib: 128
+  missing_sensor_s: 5.0
+  minimum_disk_free_gib: 5.0
+timing:
+  baseline_cell_s: 120
+  calibration_s: 1200
+  calibration_window_start_s: 600
+  calibration_window_end_s: 1200
+  condition_s: 300
+  steady_s: 1800
+  burst_cycles: 3
+  low_s: 60
+  burst_s: 15
+  recovery_s: 90
+  unique_s: 300
+  idle_s: 180
+  memory_window_s: 300
+  min_percentile_samples_p95: 400
+  min_percentile_samples_p99: 2000
+  min_safety_sample_fraction: 0.95

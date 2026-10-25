@@ -121,6 +121,42 @@ def build_cases(workload: dict, seed: int) -> list[dict]:
     return cases
 
 
+def build_stress_variants(cases: list[dict], seed: int,
+                          variants_per_case: int = 128) -> list[dict]:
+    """Build a bounded, seeded set of unique prompt cases.
+
+    Flow: Checked cases and seed supplied → Check limits → Add unique markers → Shuffle with seed → Return cases
+    """
+    if not isinstance(cases, list) or not cases or len(cases) > 10_000:
+        raise ValueError("cases must contain 1 to 10000 entries")
+    if type(seed) is not int or not 0 <= seed <= 2**32 - 1:
+        raise ValueError("seed must be an integer from zero to 4294967295")
+    if type(variants_per_case) is not int or not 1 <= variants_per_case <= 1000:
+        raise ValueError("variants_per_case must be from 1 to 1000")
+    result = []
+    identities = set()
+    for case in cases:
+        if (not isinstance(case, dict) or not isinstance(case.get("case_id"), str)
+                or not isinstance(case.get("prompt"), str)):
+            raise ValueError("each case must contain a text identity and prompt")
+        order = list(range(variants_per_case))
+        random.Random(seed ^ len(result) ^ len(case["case_id"])).shuffle(order)
+        for variant in order:
+            identity = f"{case['case_id']}-v{variant:04d}"
+            if identity in identities:
+                raise ValueError("stress variant identities must be unique")
+            identities.add(identity)
+            prompt = f"[variant {seed:08x}-{len(result):06d}]\n{case['prompt']}"
+            if len(prompt) > 100_000:
+                raise ValueError("stress variant prompt exceeds 100000 characters")
+            result.append({**case, "case_id": identity, "prompt": prompt})
+            if len(result) > 100_000:
+                raise ValueError("stress workload exceeds 100000 variants")
+    if sum(len(case["prompt"]) for case in result) > 10_000_000:
+        raise ValueError("stress workload exceeds 10000000 prompt characters")
+    return result
+
+
 def explicit_cases(workload: dict) -> list[dict]:
     """Check named cases and expand their explicit text in the supplied order.
 

@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -30,6 +31,64 @@ MANIFEST_KEYS = frozenset(("schema_version", "run_id", "created_utc", "environme
                           "settings", "measurement", "warmup", "duration_s", "endpoint", "mode",
                           "notes", "artifacts", "run_status", "stop_reason", "started_monotonic_s",
                           "finished_monotonic_s"))
+
+
+def capture_power_state() -> dict:
+    """Read Windows power-line state from the WSL host.
+
+    Flow: Find PowerShell → Query the Windows power API → Map the result → Return status or unknown
+    """
+    result = {"line_status": "unknown", "method": "unavailable"}
+    executable = shutil.which("powershell.exe")
+    if executable is None:
+        return result
+    command = ("Add-Type -AssemblyName System.Windows.Forms; "
+               "[System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()")
+    try:
+        completed = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", command],
+                                   capture_output=True, text=True, timeout=5, check=True)
+        value = completed.stdout.strip().lower()
+        if value in ("online", "offline", "unknown"):
+            result.update(line_status=value, method="windows_system_information")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+def capture_source_snapshot(root: str | Path | None = None) -> dict:
+    """Hash checked source files and record the current revision.
+
+    Flow: Resolve project root → Hash source files in fixed folders → Read Git revision and dirty state → Return identity
+    """
+    selected = Path(root).resolve() if root is not None else Path(__file__).resolve().parents[1]
+    extensions = {".py", ".yaml", ".yml", ".toml", ".sh", ".txt"}
+    digest = hashlib.sha256()
+    names = []
+    for folder in ("benchmark", "inference", "telemetry", "configs", "runtimes", "scripts", "tests"):
+        directory = selected / folder
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.suffix not in extensions:
+                continue
+            if any(part in {".venv", ".venv-sglang", "__pycache__", ".pytest_cache"} for part in path.parts):
+                continue
+            relative = path.relative_to(selected).as_posix()
+            digest.update(relative.encode())
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            names.append(relative)
+    revision = dirty = None
+    try:
+        revision = subprocess.run(["git", "-C", str(selected), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+        status = subprocess.run(["git", "-C", str(selected), "status", "--porcelain"],
+                                capture_output=True, text=True, timeout=5, check=True).stdout
+        dirty = bool(status.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"revision": revision or None, "dirty": dirty, "source_hash": digest.hexdigest(),
+            "file_count": len(names), "hash_method": "sha256_checked_source_files"}
 
 
 def hash_config(config: dict) -> str:

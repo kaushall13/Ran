@@ -252,3 +252,40 @@ def test_cancellation_and_stop_control():
             with pytest.raises(ValueError):
                 await run_closed_loop(cases, send, **kwargs)
     asyncio.run(run())
+
+def test_stress_variants_are_seeded_unique_and_bounded():
+    """Build reproducible prompt variants with unique request identities.
+
+    Flow: Supply bounded base cases and seed → Build variants twice → Check identity, order, and limits
+    """
+    from benchmark.workloads import build_stress_variants
+
+    base = [
+        {"case_id": "short", "prompt": "Explain one system limit.", "max_tokens": 64},
+        {"case_id": "long", "prompt": "Explain a measured workload. " * 10, "max_tokens": 128},
+    ]
+    first = build_stress_variants(base, seed=5701, variants_per_case=8)
+    second = build_stress_variants(base, seed=5701, variants_per_case=8)
+    assert first == second
+    assert len(first) == 16
+    assert len({case["case_id"] for case in first}) == 16
+    assert all("[variant 00001645-" in case["prompt"] for case in first)
+    assert len({case["prompt"] for case in first}) == 16
+
+
+def test_stress_variants_reject_bad_limits_and_duplicate_ids():
+    """Reject unsafe variant counts, seeds, and duplicate base identities.
+
+    Flow: Supply invalid variant inputs → Build variants → Check each input fails
+    """
+    from benchmark.workloads import build_stress_variants
+
+    cases = [{"case_id": "same", "prompt": "one"}, {"case_id": "same", "prompt": "two"}]
+    for arguments in [
+        ([], 1, 1),
+        ([{"case_id": "x", "prompt": "a"}], True, 1),
+        ([{"case_id": "x", "prompt": "a"}], 1, 0),
+        (cases, 1, 1),
+    ]:
+        with pytest.raises(ValueError):
+            build_stress_variants(arguments[0], arguments[1], arguments[2])

@@ -108,3 +108,48 @@ def test_header_parser_rejects_mismatched_bytes_and_path_escape(tmp_path):
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"x": "../escape"}}))
     with pytest.raises(ValueError):
         read_safetensors_headers(tmp_path)
+
+def test_power_state_records_online_and_unknown(monkeypatch):
+    """Map host power state and retain unknown when the query fails.
+
+    Flow: Supply a bounded PowerShell result → Capture power state → Check online and unavailable values
+    """
+    from types import SimpleNamespace
+    import telemetry.environment as environment
+
+    monkeypatch.setattr(environment.shutil, "which", lambda name: "/fake/powershell.exe")
+    monkeypatch.setattr(environment.subprocess, "run",
+                        lambda *args, **kwargs: SimpleNamespace(stdout="Online\n"))
+    assert environment.capture_power_state() == {
+        "line_status": "online", "method": "windows_system_information"
+    }
+    monkeypatch.setattr(environment.subprocess, "run",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("not available")))
+    assert environment.capture_power_state() == {
+        "line_status": "unknown", "method": "unavailable"
+    }
+
+
+def test_source_snapshot_hashes_checked_files_and_ignores_cache(tmp_path):
+    """Hash selected source files without hashing generated cache files.
+
+    Flow: Write source and cache files → Capture identity → Change source → Check hash and file count
+    """
+    from telemetry.environment import capture_source_snapshot
+
+    source = tmp_path / "benchmark" / "sample.py"
+    source.parent.mkdir()
+    source.write_text("value = 1\n", encoding="utf-8")
+    cache = tmp_path / "benchmark" / "__pycache__"
+    cache.mkdir()
+    (cache / "sample.cpython-312.pyc").write_bytes(b"first")
+    first = capture_source_snapshot(tmp_path)
+    (cache / "sample.cpython-312.pyc").write_bytes(b"changed")
+    cached = capture_source_snapshot(tmp_path)
+    assert first["source_hash"] == cached["source_hash"]
+    assert first["file_count"] == 1
+    source.write_text("value = 2\n", encoding="utf-8")
+    changed = capture_source_snapshot(tmp_path)
+    assert changed["source_hash"] != first["source_hash"]
+    assert changed["revision"] is None
+    assert changed["dirty"] is None
