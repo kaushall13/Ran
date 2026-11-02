@@ -6,8 +6,18 @@ Require one GPU. Resolve model paths from the repository root before server star
 Flow: Engine mapping received → Check model labels and limits → Require one device → Check
 precision → Resolve model path
 """
+import importlib
 import math
+import subprocess
+import sys
 from pathlib import Path
+
+ENGINE_VERSIONS = {"vllm": "0.30.0", "sglang": "0.5.21"}
+ENGINE_SETTING_KEYS = {
+    "runtime", "logical_name", "model_path", "served_model_name", "dtype",
+    "gpu_memory_utilization", "max_model_len", "tensor_parallel_size", "port",
+    "max_num_seqs", "max_prompt_tokens", "enforce_eager", "attention_backend",
+}
 
 
 def check_engine_settings(cfg: dict) -> None:
@@ -17,6 +27,9 @@ def check_engine_settings(cfg: dict) -> None:
     count and memory fraction → Check precision → Resolve model path
     If settings fail: Raise ValueError
     """
+    unknown = set(cfg) - ENGINE_SETTING_KEYS
+    if unknown:
+        raise ValueError(f"unsupported engine setting: {sorted(unknown)[0]}")
     for key in ("logical_name", "model_path", "served_model_name"):
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise ValueError(f"{key} must contain text")
@@ -28,11 +41,49 @@ def check_engine_settings(cfg: dict) -> None:
     if (max_prompt_tokens is not None
             and (type(max_prompt_tokens) is not int or not 1 <= max_prompt_tokens <= cfg.get("max_model_len", 4096))):
         raise ValueError("max_prompt_tokens must be within the model context")
-    if cfg.get("tensor_parallel_size", 1) != 1:
+    if type(cfg.get("tensor_parallel_size", 1)) is not int or cfg.get("tensor_parallel_size", 1) != 1:
         raise ValueError("this service requires one GPU")
     fraction = cfg.get("gpu_memory_utilization", 0.85)
-    if not math.isfinite(fraction) or not 0 < fraction < 1:
+    if (type(fraction) not in (int, float) or not math.isfinite(fraction)
+            or not 0 < fraction < 1):
         raise ValueError("gpu_memory_utilization must be between zero and one")
     if cfg.get("dtype", "bfloat16") not in ("bfloat16", "float16", "auto"):
         raise ValueError("unsupported dtype")
+    if "enforce_eager" in cfg and type(cfg["enforce_eager"]) is not bool:
+        raise ValueError("enforce_eager must be a boolean")
+    if "attention_backend" in cfg and (not isinstance(cfg["attention_backend"], str)
+                                        or not cfg["attention_backend"].strip()):
+        raise ValueError("attention_backend must contain text")
     cfg["model_path"] = str(Path(__file__).resolve().parents[1] / cfg["model_path"])
+
+
+def build_launch_spec(runtime: str, cfg: dict, interpreter: str | Path | None = None) -> dict:
+    """Check the pinned engine version and return its exact local launch command.
+
+    Flow: Runtime and settings supplied → Check configuration → Probe selected interpreter →
+    Build command with the existing runtime mapping → Return evidence
+    If version or settings are unsupported: Raise ValueError
+    """
+    if runtime not in ENGINE_VERSIONS:
+        raise ValueError("unsupported engine runtime")
+    checked = dict(cfg)
+    checked.setdefault("runtime", runtime)
+    if checked["runtime"] != runtime:
+        raise ValueError("runtime setting does not match selected engine")
+    check_engine_settings(checked)
+    selected = str(interpreter or sys.executable)
+    probe = subprocess.run(
+        [selected, "-I", "-c", "from importlib.metadata import version; import sys; print(version(sys.argv[1]))", runtime],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    version = probe.stdout.strip()
+    if version != ENGINE_VERSIONS[runtime]:
+        raise ValueError(f"unsupported {runtime} version: {version}")
+    module = importlib.import_module(f"runtimes.{runtime}.serve")
+    command = module.build_server_command(checked, selected)
+    return {"runtime": runtime, "engine_version": version, "interpreter": selected,
+            "settings": {key: checked[key] for key in
+                         ("logical_name", "served_model_name", "dtype", "max_model_len",
+                          "max_num_seqs", "gpu_memory_utilization", "enforce_eager")
+                         if key in checked},
+            "command": command}

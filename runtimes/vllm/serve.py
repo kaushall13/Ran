@@ -138,6 +138,10 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
     """
     from runtimes.settings import check_engine_settings
     check_engine_settings(cfg)
+    if cfg.get("runtime", "vllm") != "vllm":
+        raise ValueError("engine runtime does not match vLLM launcher")
+    if "attention_backend" in cfg:
+        raise ValueError("attention_backend is not mapped by the vLLM launcher")
     command = [interpreter, "-m", "runtimes.vllm.server", "--model", cfg["model_path"],
                "--served-model-name", cfg["served_model_name"], "--host", "127.0.0.1",
                "--port", str(cfg.get("port", 8001)), "--dtype", cfg.get("dtype", "bfloat16"),

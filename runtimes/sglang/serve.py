@@ -152,6 +152,8 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
     """
     from runtimes.settings import check_engine_settings
     check_engine_settings(cfg)
+    if cfg.get("runtime", "sglang") != "sglang":
+        raise ValueError("engine runtime does not match SGLang launcher")
     command = [interpreter, "-m", "runtimes.sglang.server", "--model-path", cfg["model_path"],
                "--served-model-name", cfg["served_model_name"], "--host", "127.0.0.1",
                "--port", str(cfg.get("port", 8002)), "--dtype", cfg.get("dtype", "bfloat16"),

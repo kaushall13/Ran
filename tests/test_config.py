@@ -6,11 +6,14 @@ Flow: Repository configuration and controlled inputs supplied → Check server l
 commands → Check request data copies
 """
 import pytest
+from types import SimpleNamespace
 
 from inference.config import ServiceConfig, load_service_config, validate_service_config
 from inference.recovery import RecoveryPolicy
 from inference.request import InferenceRequest
 from runtimes.vllm.serve import build_server_command
+from runtimes.sglang.serve import build_server_command as build_sglang_server_command
+from runtimes.settings import build_launch_spec, check_engine_settings
 
 
 def test_service_settings_and_engine_command():
@@ -26,6 +29,65 @@ def test_service_settings_and_engine_command():
     cfg.workers = 2
     with pytest.raises(ValueError):
         validate_service_config(cfg)
+
+
+def test_engine_experiment_settings_use_strict_types():
+    """Reject boolean capacities and nonboolean experiment toggles.
+
+    Flow: Model settings copied → Invalid numeric or eager type assigned → Setting check rejects it
+    """
+    model = dict(load_service_config("configs/service.yaml").model)
+    for key, value in (("tensor_parallel_size", True), ("gpu_memory_utilization", True),
+                       ("enforce_eager", 1)):
+        invalid = dict(model, **{key: value})
+        with pytest.raises(ValueError):
+            check_engine_settings(invalid)
+    model["enforce_eager"] = False
+    check_engine_settings(model)
+    with pytest.raises(ValueError, match="unsupported engine setting"):
+        check_engine_settings(dict(model, ignored_experiment_flag=True))
+
+
+def test_vllm_launcher_rejects_unmapped_attention_backend():
+    """Reject a known setting when the selected launcher does not map it.
+
+    Flow: vLLM settings supplied with an SGLang-only option → Command builder refuses it
+    """
+    model = dict(load_service_config("configs/service.yaml").model)
+    model["attention_backend"] = "triton"
+    with pytest.raises(ValueError, match="not mapped by the vLLM launcher"):
+        build_server_command(model, "/engine/python")
+
+
+def test_sglang_launcher_keeps_its_supported_attention_backend():
+    """Keep the existing SGLang attention mapping after stricter setting checks.
+
+    Flow: SGLang service loaded → Native command built → Attention backend and graph flags checked
+    """
+    model = dict(load_service_config("configs/service.sglang.yaml").model)
+    command = build_sglang_server_command(model, "/engine-sglang/python")
+    assert command[command.index("--attention-backend") + 1] == "triton"
+    assert "--disable-cuda-graph" in command
+
+
+def test_launch_spec_checks_pinned_version_and_maps_eager(monkeypatch):
+    """Check the selected package version and preserve the exact eager argument mapping.
+
+    Flow: Checked model supplied → Version probe controlled → Launch spec built → Version mismatch rejected
+    """
+    import runtimes.settings as settings
+
+    cfg = dict(load_service_config("configs/service.yaml").model)
+    monkeypatch.setattr(settings.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="0.30.0\n"))
+    spec = build_launch_spec("vllm", cfg, "/engine/python")
+    assert spec["engine_version"] == "0.30.0"
+    assert "--enforce-eager" in spec["command"]
+    cfg["enforce_eager"] = False
+    spec = build_launch_spec("vllm", cfg, "/engine/python")
+    assert "--enforce-eager" not in spec["command"]
+    monkeypatch.setattr(settings.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="9.9.9\n"))
+    with pytest.raises(ValueError, match="unsupported vllm version"):
+        build_launch_spec("vllm", cfg, "/engine/python")
 
 
 def test_request_intake_limits_are_loaded_and_checked():
