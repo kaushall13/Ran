@@ -120,3 +120,138 @@ def test_manifest_writer_rejects_nonfinite_values(tmp_path):
     """
     with pytest.raises(ValueError):
         comparison._atomic_json(tmp_path / "manifest.json", {"value": float("nan")})
+
+
+def test_idea4_recipe_prepares_six_single_setting_change_legs(tmp_path, monkeypatch):
+    """Prepare all treatment snapshots with only the eager switch changed.
+
+    Flow: Idea 4 recipe supplied → Six ordered snapshots prepared → Settings and paths checked
+    """
+    monkeypatch.setattr(comparison, "ARTIFACT_ROOT", tmp_path)
+    monkeypatch.setattr(comparison, "PHASE2", tmp_path)
+    monkeypatch.setattr(comparison, "build_launch_spec", lambda runtime, cfg, interpreter: {
+        "runtime": runtime, "engine_version": "0.30.0", "command": [str(interpreter), "engine"]})
+    recipe = comparison.load_recipe("Ideas/phase2/idea-4-eager-vs-compiled.yaml")
+    assert recipe["differences"] == {"engine.enforce_eager": [True, False]}
+    folder = comparison.prepare_comparison("Ideas/phase2/idea-4-eager-vs-compiled.yaml")
+    manifest = json.loads((folder / "manifest.json").read_text())
+    assert [leg["id"] for leg in manifest["legs"]] == [
+        "pair-01-A", "pair-01-B", "pair-02-B", "pair-02-A", "pair-03-A", "pair-03-B"]
+    assert [yaml.safe_load(Path(leg["directory"], "engine.yaml").read_text())["enforce_eager"]
+            for leg in manifest["legs"]] == [True, False, False, True, True, False]
+    assert all(folder.resolve() in Path(leg["service_config"]).resolve().parents
+               for leg in manifest["legs"])
+
+
+def test_fresh_identity_uses_historical_service_observation():
+    """Reject a reused engine even when an older top-level identity is null.
+
+    Flow: Historical completed leg supplied → Read service observation → Reused instance rejected
+    """
+    campaign = {"legs": [{"status": "completed", "instance_id": None,
+                          "service_before": {"instance_id": "old", "gateway_pid": 100},
+                          "service_after": {"gateway_pid": 100}}]}
+    with pytest.raises(ValueError, match="restart the engine"):
+        comparison._require_fresh_service(campaign, {
+            "instance_id": "old", "gateway_pid": 101, "engine_pid": 201})
+    with pytest.raises(ValueError, match="restart the gateway"):
+        comparison._require_fresh_service(campaign, {
+            "instance_id": "new", "gateway_pid": 100, "engine_pid": 202})
+    comparison._require_fresh_service(campaign, {
+        "instance_id": "new", "gateway_pid": 102, "engine_pid": 202})
+
+
+def test_checked_suite_rebuilds_runs_and_rejects_external_raw_paths(tmp_path, monkeypatch):
+    """Recompute saved suite values from contained raw run directories.
+
+    Flow: Suite and raw run paths supplied → Check containment and coverage → Rebuild aggregates
+    """
+    campaign = tmp_path / "campaign"
+    suite_dir = campaign / "suite"
+    suite_dir.mkdir(parents=True)
+    case_ids = [f"case-{index}" for index in range(10)]
+    cases = [{"case_id": case_id} for case_id in case_ids]
+    runs = []
+    for profile in ("sequential", "concurrent", "overload"):
+        raw_dir = campaign / "runs" / profile
+        raw_dir.mkdir(parents=True)
+        runs.append({"profile": profile, "repeat": 1, "directory": str(raw_dir),
+                     "run_id": profile, "workload_hash": profile})
+    suite = {"status": "completed", "planned_repeats": 1, "cases": cases, "runs": runs}
+    (suite_dir / "suite.json").write_text(json.dumps(suite))
+
+    def summarize(raw_dir, selected_cases):
+        profile = raw_dir.name
+        normal = profile != "overload"
+        return {"run_id": profile, "workload_hash": profile, "stop_reason": None,
+                "context_check": {"over_capacity": []},
+                "case_counts": {case_id: 1 for case_id in case_ids} if normal else {},
+                "metrics": {
+                    "outcomes": {"completed": 10 if normal else 2,
+                                 "counts": {"rejected": 1, "failed": 0, "unknown": 0}},
+                    "prompt_tokens": {"known_requests": 10 if normal else 2},
+                    "completion_tokens": {"known_requests": 10 if normal else 2},
+                    "admission_parity": {"missing_pairs": 0, "mismatches": 0},
+                }, "throughput": {"output_tokens_per_s": 100.0},
+                "hardware": {}, "cases": {}}
+
+    monkeypatch.setattr(comparison, "summarize_run", summarize)
+    checked = comparison._checked_suite(suite_dir, campaign)
+    assert [run["profile"] for run in checked["runs"]] == ["sequential", "concurrent", "overload"]
+    assert checked["aggregate"]["concurrent"]["throughput.output_tokens_per_s"]["median"] == 100.0
+
+    external = tmp_path / "external"
+    external.mkdir()
+    suite["runs"][0]["directory"] = str(external)
+    (suite_dir / "suite.json").write_text(json.dumps(suite))
+    with pytest.raises(ValueError, match="inside the campaign"):
+        comparison._checked_suite(suite_dir, campaign)
+
+
+def test_paired_summary_reports_direction_and_observed_range():
+    """Retain all pair changes and summarize their observed distribution.
+
+    Flow: Three paired changes supplied → Calculate median and range → Return all pair values
+    """
+    pairs = [{"metrics": {"throughput": {"relative_change_pct": value}}}
+             for value in (10.0, -10.0, 30.0)]
+    summary = comparison._paired_summary(pairs)["throughput"]
+    assert summary == {"pair_changes_pct": [10.0, -10.0, 30.0], "known_pairs": 3,
+                       "median_change_pct": 10.0, "min_change_pct": -10.0,
+                       "max_change_pct": 30.0}
+    assert comparison._paired_summary([{"metrics": {"throughput": {
+        "relative_change_pct": None}}}])["throughput"]["median_change_pct"] is None
+
+
+def test_selected_values_includes_decode_heavy_case_metrics():
+    """Read the actual flattened per-case paths returned by suite aggregation.
+
+    Flow: Aggregated profile metrics supplied → Decode-heavy latency and output counts selected
+    → Values returned for pair comparison
+    """
+    suite = {"aggregate": {
+        "sequential": {
+            "cases.short-prefill-long-decode.total_ms.p50": {"median": 1200.0},
+            "cases.short-prefill-long-decode.completion_tokens.sum": {"median": 256},
+        },
+        "concurrent": {
+            "cases.short-prefill-long-decode.total_ms.p50": {"median": 900.0},
+            "cases.short-prefill-long-decode.completion_tokens.sum": {"median": 256},
+        },
+    }}
+
+    selected = comparison._selected_values(suite)
+    assert selected["sequential.cases.short-prefill-long-decode.total_ms.p50"] == 1200.0
+    assert selected["sequential.cases.short-prefill-long-decode.completion_tokens.sum"] == 256
+    assert selected["concurrent.cases.short-prefill-long-decode.total_ms.p50"] == 900.0
+    assert selected["concurrent.cases.short-prefill-long-decode.completion_tokens.sum"] == 256
+
+
+def test_compare_command_returns_one_for_invalid_evidence(monkeypatch, capsys):
+    """Return failure status when saved evidence cannot support a comparison.
+
+    Flow: Invalid comparison result supplied → Print result → Return status one
+    """
+    monkeypatch.setattr(comparison, "compare_campaign", lambda _: {"valid": False})
+    assert comparison.main(["compare", "--campaign", "campaign"]) == 1
+    assert '"valid": false' in capsys.readouterr().out

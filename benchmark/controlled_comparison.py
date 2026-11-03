@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import statistics
 import subprocess
 import uuid
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ from typing import Any
 import httpx
 import yaml
 
-from benchmark.idea_suite import compare_suites, load_suite, read_json, run_suite
+from benchmark.idea_suite import aggregate_runs, compare_suites, load_suite, read_json, run_suite, summarize_run
 from inference.config import ROOT, load_service_config
 from runtimes.settings import build_launch_spec
 from telemetry.environment import capture_power_state, hash_config
@@ -33,6 +34,17 @@ PHASE2 = ROOT / "Ideas" / "phase2"
 ARTIFACT_ROOT = PHASE2 / "artifacts"
 MAX_RECIPE_BYTES = 1024 * 1024
 SUPPORTED_TREATMENTS = {"engine.enforce_eager"}
+SELECTED_METRICS = {
+    "sequential": ("metrics.total_ms.p50", "metrics.first_output_ms.p50"),
+    "concurrent": ("throughput.output_tokens_per_s", "metrics.total_ms.p50",
+                   "metrics.first_output_ms.p50"),
+    "overload": ("metrics.outcomes.completed", "metrics.outcomes.failed",
+                 "metrics.outcomes.unknown"),
+}
+DECODE_METRICS = (
+    "cases.short-prefill-long-decode.total_ms.p50",
+    "cases.short-prefill-long-decode.completion_tokens.sum",
+)
 
 
 def _resolve(path: str | Path) -> Path:
@@ -232,12 +244,48 @@ def _service_observations(cfg, expected_version: str) -> dict:
             "instance_id": e.get("instance_id"), "idle": idle}
 
 
+def _leg_instance_id(leg: dict) -> str | None:
+    """Read an engine identity from current or historical leg evidence.
+
+    Flow: Completed leg supplied → Prefer its pre-run observation → Fall back to its legacy field → Return identity
+    """
+    observed = leg.get("service_before")
+    if isinstance(observed, dict) and isinstance(observed.get("instance_id"), str):
+        return observed["instance_id"]
+    value = leg.get("instance_id")
+    return value if isinstance(value, str) else None
+
+
+def _require_fresh_service(campaign: dict, before: dict) -> None:
+    """Require a new engine instance and gateway process for each leg.
+
+    Flow: Prior completed legs and current service supplied → Compare process identities → Return or reject
+    """
+    if not isinstance(before.get("instance_id"), str) or not before["instance_id"]:
+        raise ValueError("service observation has no engine instance identity")
+    if type(before.get("gateway_pid")) is not int or before["gateway_pid"] <= 0:
+        raise ValueError("service observation has no gateway process identity")
+    if type(before.get("engine_pid")) is not int or before["engine_pid"] <= 0:
+        raise ValueError("service observation has no engine process identity")
+    for old in campaign["legs"]:
+        if old.get("status") != "completed":
+            continue
+        if _leg_instance_id(old) == before["instance_id"]:
+            raise ValueError("restart the engine before collecting another leg")
+        old_after = old.get("service_after") or {}
+        if old_after.get("gateway_pid") == before["gateway_pid"]:
+            raise ValueError("restart the gateway before collecting another leg")
+
+
 def _conditions() -> dict:
     power, gpu = capture_power_state(), sample_gpu()
     if power.get("line_status") != "online":
         raise RuntimeError("external power must be online before collection")
-    if gpu.get("temp_c") is None or gpu.get("used_mib") is None:
+    if (gpu.get("temp_c") is None or gpu.get("used_mib") is None
+            or gpu.get("total_mib") is None or gpu.get("total_mib") <= 0):
         raise RuntimeError("GPU temperature and memory observations are required")
+    if gpu["used_mib"] / gpu["total_mib"] >= 0.92:
+        raise RuntimeError("GPU memory use exceeds the collection limit")
     if gpu["temp_c"] > 85:
         raise RuntimeError("GPU temperature exceeds the collection limit")
     if gpu.get("thermal_throttle") is True:
@@ -263,9 +311,7 @@ def collect_leg(campaign_dir: str | Path, leg_id: str) -> Path:
         leg = pending
         cfg = load_service_config(leg["service_config"])
         conditions, before = _conditions(), _service_observations(cfg, leg["launch"]["engine_version"])
-        if any(old["instance_id"] == before["instance_id"]
-               for old in campaign["legs"] if old["status"] == "completed"):
-            raise ValueError("restart the engine and gateway before collecting another leg")
+        _require_fresh_service(campaign, before)
         previous = next((old for old in reversed(campaign["legs"])
                          if old["status"] == "completed"), None)
         if previous:
@@ -273,7 +319,8 @@ def collect_leg(campaign_dir: str | Path, leg_id: str) -> Path:
             current_temp = conditions["gpu"].get("temp_c")
             if previous_temp is not None and current_temp is not None and abs(previous_temp - current_temp) > 3:
                 raise ValueError("wait for comparable GPU temperature before the next leg")
-        leg.update(status="running", conditions_before=conditions, service_before=before)
+        leg.update(status="running", conditions_before=conditions, service_before=before,
+                   instance_id=before["instance_id"])
         campaign["status"] = "running"
         _atomic_json(manifest_path, campaign)
         try:
@@ -281,10 +328,16 @@ def collect_leg(campaign_dir: str | Path, leg_id: str) -> Path:
                 leg["suite_snapshot"], label=leg_id, service_config=leg["service_config"],
                 output_dir=str(Path(leg["directory"]) / "benchmark"), repeats=1))
             suite = read_json(run_dir / "suite.json")
+            leg.update(run_directory=str(run_dir), suite_status=suite["status"])
+            _atomic_json(manifest_path, campaign)
             after = _service_observations(cfg, leg["launch"]["engine_version"])
             conditions_after = _conditions()
             if before["instance_id"] != after["instance_id"]:
                 raise RuntimeError("engine instance changed during collection")
+            if before["gateway_pid"] != after["gateway_pid"]:
+                raise RuntimeError("gateway process changed during collection")
+            if before.get("engine_pid") != after.get("engine_pid"):
+                raise RuntimeError("engine process changed during collection")
             leg.update(status="completed", run_directory=str(run_dir), suite_status=suite["status"],
                        service_after=after, conditions_after=conditions_after)
         except BaseException as error:
@@ -297,10 +350,124 @@ def collect_leg(campaign_dir: str | Path, leg_id: str) -> Path:
         return Path(leg["run_directory"])
 
 
-def compare_campaign(campaign_dir: str | Path) -> dict:
-    """Compare complete saved legs with the existing suite compatibility rules.
+def _checked_suite(run_dir: Path, campaign_dir: Path) -> dict:
+    """Rebuild suite measurements from campaign-contained raw run files.
 
-    Flow: Read campaign → Require complete legs → Compare each pair → Save paired result → Return evidence
+    Flow: Suite directory supplied → Check every raw path → Recompute run evidence → Return verified suite
+    """
+    run_dir = run_dir.resolve()
+    if not _inside(run_dir, campaign_dir.resolve()) or not run_dir.is_dir():
+        raise ValueError("suite artifacts must remain inside the campaign directory")
+    suite = read_json(run_dir / "suite.json")
+    if suite.get("status") != "completed" or suite.get("planned_repeats") != 1:
+        raise ValueError("suite is incomplete or does not use one planned repeat")
+    cases = suite.get("cases")
+    if not isinstance(cases, list) or len(cases) != 10:
+        raise ValueError("suite must preserve all ten workload cases")
+    expected_case_ids = {case.get("case_id") for case in cases if isinstance(case, dict)}
+    if len(expected_case_ids) != 10 or None in expected_case_ids:
+        raise ValueError("suite case identifiers are invalid")
+    recorded = suite.get("runs")
+    if not isinstance(recorded, list) or len(recorded) != 3 or not all(isinstance(item, dict) for item in recorded):
+        raise ValueError("suite must contain one run for each profile")
+    if {(item.get("profile"), item.get("repeat")) for item in recorded} != {
+        ("sequential", 1), ("concurrent", 1), ("overload", 1)
+    }:
+        raise ValueError("suite profiles or repeat numbers are invalid")
+    rebuilt = []
+    for item in recorded:
+        raw_dir = Path(item.get("directory", "")).resolve()
+        if not _inside(raw_dir, campaign_dir.resolve()) or not raw_dir.is_dir():
+            raise ValueError("raw run files must remain inside the campaign directory")
+        summary = summarize_run(raw_dir, cases)
+        if (summary["run_id"] != item.get("run_id")
+                or summary["workload_hash"] != item.get("workload_hash")):
+            raise ValueError("saved suite run identity differs from raw evidence")
+        if summary["stop_reason"] is not None or summary["context_check"]["over_capacity"]:
+            raise ValueError("raw run stopped early or exceeded model context")
+        if item["profile"] in ("sequential", "concurrent"):
+            if summary["case_counts"] != {case_id: 1 for case_id in expected_case_ids}:
+                raise ValueError("normal profile does not contain each case exactly once")
+            metrics = summary["metrics"]
+            if (metrics["outcomes"]["completed"] != 10
+                    or metrics["prompt_tokens"]["known_requests"] != 10
+                    or metrics["completion_tokens"]["known_requests"] != 10):
+                raise ValueError("normal profile has incomplete outcomes or token usage")
+            parity = metrics["admission_parity"]
+            if parity["missing_pairs"] != 0 or parity["mismatches"] != 0:
+                raise ValueError("normal profile has missing or mismatched prompt-token evidence")
+        rebuilt.append({**summary, "profile": item["profile"], "repeat": item["repeat"]})
+    suite["runs"] = rebuilt
+    suite["aggregate"] = aggregate_runs(rebuilt)
+    return suite
+
+
+def _selected_values(suite: dict) -> dict[str, float | int | None]:
+    values = {}
+    for profile, paths in SELECTED_METRICS.items():
+        metrics = suite["aggregate"].get(profile, {})
+        for name in paths:
+            stat = metrics.get(name, {})
+            value = stat.get("median") if isinstance(stat, dict) else None
+            values[f"{profile}.{name}"] = value if type(value) in (int, float) else None
+        if profile == "overload":
+            for name, stat in metrics.items():
+                if name.startswith("metrics.outcomes.counts."):
+                    value = stat.get("median") if isinstance(stat, dict) else None
+                    values[f"{profile}.{name}"] = value if type(value) in (int, float) else None
+    for profile in ("sequential", "concurrent"):
+        metrics = suite["aggregate"].get(profile, {})
+        for name in DECODE_METRICS:
+            stat = metrics.get(name, {})
+            value = stat.get("median") if isinstance(stat, dict) else None
+            values[f"{profile}.{name}"] = value if type(value) in (int, float) else None
+    return values
+
+
+def _paired_summary(pairs: list[dict]) -> dict:
+    """Summarize selected changes across paired conditions.
+
+    Flow: Paired values supplied → Calculate absolute and relative changes → Return medians and observed ranges
+    """
+    names = sorted(set().union(*(pair.get("metrics", {}).keys() for pair in pairs)))
+    summary = {}
+    for name in names:
+        changes = [pair.get("metrics", {}).get(name, {}).get("relative_change_pct") for pair in pairs]
+        known = [value for value in changes if type(value) in (int, float)]
+        summary[name] = {
+            "pair_changes_pct": changes,
+            "known_pairs": len(known),
+            "median_change_pct": statistics.median(known) if known else None,
+            "min_change_pct": min(known) if known else None,
+            "max_change_pct": max(known) if known else None,
+        }
+    return summary
+
+
+def _identity_reasons(legs: list[dict]) -> list[str]:
+    reasons = []
+    seen_instances, seen_gateways = set(), set()
+    for leg in legs:
+        before, after = leg.get("service_before") or {}, leg.get("service_after") or {}
+        instance = before.get("instance_id") or leg.get("instance_id")
+        gateway = before.get("gateway_pid")
+        if not instance or not gateway:
+            reasons.append(f"{leg.get('id')} has missing process identity evidence")
+            continue
+        if instance in seen_instances or gateway in seen_gateways:
+            reasons.append(f"{leg.get('id')} reused an engine or gateway identity")
+        seen_instances.add(instance)
+        seen_gateways.add(gateway)
+        if (instance != after.get("instance_id") or gateway != after.get("gateway_pid")
+                or before.get("engine_pid") != after.get("engine_pid")):
+            reasons.append(f"{leg.get('id')} changed service identity during collection")
+    return reasons
+
+
+def compare_campaign(campaign_dir: str | Path) -> dict:
+    """Compare complete saved legs and retain a compact verified metric set.
+
+    Flow: Read campaign → Rebuild raw evidence → Check identities and settings → Save paired summary
     """
     folder = _resolve(campaign_dir)
     if not _inside(folder, PHASE2.resolve()):
@@ -313,21 +480,43 @@ def compare_campaign(campaign_dir: str | Path) -> dict:
     actual = [(leg.get("pair"), leg.get("condition")) for leg in campaign.get("legs", [])]
     if actual != expected or any(leg.get("status") != "completed" for leg in campaign["legs"]):
         raise ValueError("campaign has incomplete legs")
+    identity_errors = _identity_reasons(campaign["legs"])
     pairs = []
     for number in sorted({leg["pair"] for leg in campaign["legs"]}):
         legs = {leg["condition"]: leg for leg in campaign["legs"] if leg["pair"] == number}
-        run_a = Path(legs["A"]["run_directory"]).resolve()
-        run_b = Path(legs["B"]["run_directory"]).resolve()
-        if not _inside(run_a, folder) or not _inside(run_b, folder):
-            raise ValueError("suite artifacts must remain inside the campaign directory")
-        a = read_json(run_a / "suite.json")
-        b = read_json(run_b / "suite.json")
-        result = compare_suites(a, b)
-        pairs.append({"pair": number, "compatible": result["compatible"],
-                      "reasons": result["reasons"], "setting_changes": result["setting_changes"],
-                      "metrics": result["metrics"]})
+        reasons = [reason for reason in identity_errors
+                   if any(leg["id"] in reason for leg in legs.values())]
+        pair = {"pair": number, "compatible": False, "reasons": reasons,
+                "setting_changes": {}, "metrics": {}}
+        try:
+            a = _checked_suite(Path(legs["A"]["run_directory"]), folder)
+            b = _checked_suite(Path(legs["B"]["run_directory"]), folder)
+            result = compare_suites(a, b)
+            changes = result["setting_changes"]
+            if campaign["mode"] == "control" and changes:
+                result["reasons"].append("control settings changed")
+            if campaign["mode"] == "treatment" and changes != {
+                "engine.enforce_eager": {"before": True, "after": False}
+            }:
+                result["reasons"].append("treatment settings do not match eager true to false")
+            pair.update(compatible=result["compatible"] and not result["reasons"],
+                        reasons=sorted(set(pair["reasons"] + result["reasons"])), setting_changes=changes)
+            old_values, new_values = _selected_values(a), _selected_values(b)
+            for name in sorted(old_values.keys() | new_values.keys()):
+                before, after = old_values.get(name), new_values.get(name)
+                absolute = after - before if before is not None and after is not None else None
+                relative = (absolute / before * 100
+                            if absolute is not None and before not in (None, 0) else None)
+                pair["metrics"][name] = {"before": before, "after": after,
+                                         "absolute_change": absolute, "relative_change_pct": relative}
+        except (OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+            pair["reasons"] = sorted(set(pair["reasons"] + [f"raw evidence check failed: {error}"[:512]]))
+        if any(leg["id"] in reason for reason in identity_errors for leg in legs.values()):
+            pair["compatible"] = False
+        pairs.append(pair)
     output = {"campaign_id": campaign["campaign_id"], "mode": campaign["mode"],
               "valid": all(pair["compatible"] for pair in pairs), "pairs": pairs,
+              "summary": _paired_summary(pairs),
               "interpretation": "Exploratory observations. A valid comparison does not require a speedup."}
     campaign["comparisons"] = output
     _atomic_json(path, campaign)
@@ -357,8 +546,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "collect":
             print(collect_leg(args.campaign, args.leg))
             return 0
-        print(json.dumps(compare_campaign(args.campaign), indent=2, allow_nan=False))
-        return 0
+        comparison = compare_campaign(args.campaign)
+        print(json.dumps(comparison, indent=2, allow_nan=False))
+        return 0 if comparison["valid"] else 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, httpx.HTTPError) as error:
         parser.error(str(error))
     return 2

@@ -507,6 +507,30 @@ async def _test_start_and_stop_own_only_their_process_groups_async(tmp_path, mon
             await unrelated.wait()
 
 
+def test_start_services_passes_selected_environment(tmp_path, monkeypatch):
+    """Pass compiler cache controls to the two owned service processes.
+
+    Flow: Selected child environment supplied → Start both services → Check both launch environments
+    """
+    cfg = _config(tmp_path)
+    service = SimpleNamespace(
+        model={"logical_name": "test"}, runtime="vllm",
+        base_url="http://127.0.0.1:8001", host="127.0.0.1", port=8000,
+    )
+    monkeypatch.setattr(stress_suite, "build_server_command", Mock(return_value=["engine"]))
+    launches = []
+
+    async def fake_create(*argv, **kwargs):
+        launches.append((argv, kwargs["env"]))
+        return SimpleNamespace(pid=len(launches), returncode=None)
+
+    monkeypatch.setattr(stress_suite.asyncio, "create_subprocess_exec", fake_create)
+    env = {"VLLM_CACHE_ROOT": "/campaign/cache/vllm"}
+    processes = asyncio.run(stress_suite.start_services(cfg, tmp_path / "attempt", service, env=env))
+    assert len(processes) == 2
+    assert [child_env for _, child_env in launches] == [env, env]
+
+
 def test_cooldown_requires_stable_temperature_and_minimum_gap(tmp_path):
     """Run the cooldown gate test with the standard event loop.
 

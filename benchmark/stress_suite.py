@@ -447,6 +447,7 @@ def _engine_python() -> Path:
 
 async def start_services(
     cfg: dict, attempt_dir: str | Path, service: Any | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, asyncio.subprocess.Process]:
     """Start vLLM and the gateway in separate owned process groups.
 
@@ -464,7 +465,7 @@ async def start_services(
             with (directory / f"{name}.log").open("ab") as log:
                 process = await asyncio.create_subprocess_exec(
                     *argv, cwd=ROOT, stdout=log, stderr=asyncio.subprocess.STDOUT,
-                    start_new_session=True,
+                    start_new_session=True, env=env,
                 )
             processes[name] = process
         return processes
