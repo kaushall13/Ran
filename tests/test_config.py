@@ -48,6 +48,21 @@ def test_engine_experiment_settings_use_strict_types():
         check_engine_settings(dict(model, ignored_experiment_flag=True))
 
 
+def test_capacity_points_map_matching_native_sequence_limits():
+    """Map each planned capacity point to equal gateway and native sequence limits.
+
+    Flow: Point settings loaded → Match admission and engine limits → Check native arguments
+    """
+    for expected in (2, 4, 8):
+        cfg = load_service_config("Ideas/phase2/configs/idea-4-service-compiled.yaml")
+        cfg.model["max_num_seqs"] = expected
+        cfg.admission.max_in_flight = expected
+        cfg = validate_service_config(cfg)
+        command = build_server_command(dict(cfg.model), "/engine/python")
+        assert cfg.admission.max_in_flight == cfg.model["max_num_seqs"] == expected
+        assert command[command.index("--max-num-seqs") + 1] == str(expected)
+
+
 def test_vllm_launcher_rejects_unmapped_attention_backend():
     """Reject a known setting when the selected launcher does not map it.
 

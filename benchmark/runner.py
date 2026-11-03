@@ -385,6 +385,9 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
         if temperature is not None and temperature > limits["max_gpu_temperature_c"]:
             stop_reason = "gpu_temperature_threshold"
             load_stop.set()
+        if sample.get("thermal_throttle") is True:
+            stop_reason = "gpu_thermal_throttle"
+            load_stop.set()
 
     async def send(case, scheduled):
         """Record one measured response and enforce the error threshold.

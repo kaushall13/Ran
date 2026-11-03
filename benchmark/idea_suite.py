@@ -204,13 +204,19 @@ def numeric_leaves(value: dict, prefix: str = "") -> dict:
     return result
 
 
-def aggregate_runs(runs: list[dict]) -> dict:
+def aggregate_runs(
+    runs: list[dict], profiles: tuple[str, ...] = ("sequential", "concurrent", "overload"),
+) -> dict:
     """Retain each repeat and summarize its median and observed range.
 
-    Flow: Run evidence supplied → Group profiles → Collect numeric values → Save repeats, medians, and ranges
+    Flow: Run evidence and profiles supplied → Group runs → Collect numeric values → Save repeats and ranges
     """
+    if (not isinstance(profiles, tuple) or not profiles
+            or any(not isinstance(name, str) or not name for name in profiles)
+            or len(set(profiles)) != len(profiles)):
+        raise ValueError("profiles must contain unique names")
     result = {}
-    for name in ("sequential", "concurrent", "overload"):
+    for name in profiles:
         selected = [run for run in runs if run["profile"] == name]
         leaves = [numeric_leaves({key: run[key] for key in ("metrics", "throughput", "hardware", "cases")}) for run in selected]
         metrics = {}

@@ -4,11 +4,21 @@ Flow: Checked inputs supplied → Prepare campaign or reject evidence → Check 
 """
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 import benchmark.controlled_comparison as comparison
+
+
+def _capacity_settings(sequences: int, tokens: int = 32768) -> tuple[dict, dict]:
+    """Build normalized capacity settings for treatment checks.
+
+    Flow: Limits supplied → Build service and engine mappings → Return both mappings
+    """
+    return ({"admission": {"max_in_flight": sequences, "max_tokens_in_flight": tokens}},
+            {"max_num_seqs": sequences})
 
 
 def test_recipe_checks_current_control_and_pair_order():
@@ -62,6 +72,84 @@ def test_recipe_rejects_unknown_fields_and_pair_count(tmp_path):
         comparison.load_recipe(path)
 
 
+def test_capacity_treatments_require_exact_coupled_fields():
+    """Accept the two capacity studies and reject unrelated setting changes.
+
+    Flow: Capacity settings supplied → Check exact sequence and token treatments → Extra change rejected
+    """
+    old_service, old_engine = _capacity_settings(2)
+    new_service, new_engine = _capacity_settings(4)
+    differences = {"admission.max_in_flight": (2, 4), "engine.max_num_seqs": (2, 4)}
+    comparison._check_treatment(2, "treatment", "sequence_capacity", differences,
+                                old_service, new_service, old_engine, new_engine)
+    fixed_service, fixed_engine = _capacity_settings(4, 6144)
+    full_service, full_engine = _capacity_settings(4, 16384)
+    comparison._check_treatment(2, "treatment", "token_budget",
+                                {"admission.max_tokens_in_flight": (6144, 16384)},
+                                fixed_service, full_service, fixed_engine, full_engine)
+    with pytest.raises(ValueError, match="sequence capacity"):
+        comparison._check_treatment(2, "treatment", "sequence_capacity",
+                                    {**differences, "engine.dtype": ("bfloat16", "float16")},
+                                    old_service, new_service, old_engine, new_engine)
+
+
+def test_capacity_treatment_rejects_uncoupled_slots():
+    """Reject capacity settings whose admission and engine sequence limits differ.
+
+    Flow: Uncoupled limits supplied → Check sequence treatment → Validation error raised
+    """
+    old_service, old_engine = _capacity_settings(2)
+    new_service, new_engine = _capacity_settings(4)
+    new_service["admission"]["max_in_flight"] = 8
+    with pytest.raises(ValueError, match="must equal"):
+        comparison._check_treatment(2, "treatment", "sequence_capacity",
+                                    {"admission.max_in_flight": (2, 8),
+                                     "engine.max_num_seqs": (2, 4)},
+                                    old_service, new_service, old_engine, new_engine)
+
+
+def test_capacity_control_also_requires_coupled_sequence_limits():
+    """Require engine and gateway capacity to agree even in an A/A control.
+
+    Flow: Identical but internally inconsistent conditions supplied → Control checked → Rejected
+    """
+    service, engine = _capacity_settings(2)
+    service["admission"]["max_in_flight"] = 4
+    with pytest.raises(ValueError, match="must equal"):
+        comparison._check_treatment(2, "control", "sequence_capacity", {},
+                                    service, service, engine, engine)
+
+
+def test_version_two_recipe_uses_capacity_loader(tmp_path, monkeypatch):
+    """Load a version-two recipe through the capacity workload boundary.
+
+    Flow: Capacity recipe supplied → Normalize service settings → Capacity loader called → Recipe returned
+    """
+    paths = {name: tmp_path / name for name in ("baseline.yaml", "candidate.yaml", "capacity.yaml")}
+    for path in paths.values():
+        path.write_text("value: true\n")
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(yaml.safe_dump({
+        "version": 2, "mode": "treatment", "study": "sequence_capacity", "pairs": 3,
+        "baseline_service": str(paths["baseline.yaml"]),
+        "candidate_service": str(paths["candidate.yaml"]), "suite": str(paths["capacity.yaml"]),
+    }))
+    old_service, old_engine = _capacity_settings(2)
+    new_service, new_engine = _capacity_settings(4)
+    monkeypatch.setattr(comparison, "_inside", lambda path, root: True)
+    monkeypatch.setattr(comparison, "_normal_service", lambda path: (
+        (old_service, old_engine, path) if path.name == "baseline.yaml"
+        else (new_service, new_engine, path)))
+    loaded = []
+    monkeypatch.setattr(comparison, "load_capacity_workload", lambda path: loaded.append(path) or {})
+
+    recipe = comparison.load_recipe(recipe_path)
+
+    assert recipe["study"] == "sequence_capacity"
+    assert set(recipe["differences"]) == {"admission.max_in_flight", "engine.max_num_seqs"}
+    assert loaded == [paths["capacity.yaml"]]
+
+
 def test_prepare_snapshots_all_legs_inside_campaign(tmp_path, monkeypatch):
     """Save suite, configs, and commands below the selected artifact root.
 
@@ -80,6 +168,12 @@ def test_prepare_snapshots_all_legs_inside_campaign(tmp_path, monkeypatch):
         assert Path(leg["directory"], "engine.yaml").is_file()
         assert Path(leg["directory"], "launch.json").is_file()
         assert folder.resolve() in Path(leg["service_config"]).resolve().parents
+        assert set(leg["input_hashes"]) == {"suite", "engine", "service", "launch"}
+    first = manifest["legs"][0]
+    engine_path = Path(first["directory"], "engine.yaml")
+    engine_path.write_text(engine_path.read_text() + "\n# changed\n")
+    with pytest.raises(ValueError, match="snapshot is missing or changed"):
+        comparison._verify_leg_inputs(manifest, first, folder)
 
 
 def test_collect_refuses_out_of_order_leg_before_service_access(tmp_path, monkeypatch):
@@ -159,6 +253,79 @@ def test_fresh_identity_uses_historical_service_observation():
             "instance_id": "new", "gateway_pid": 100, "engine_pid": 202})
     comparison._require_fresh_service(campaign, {
         "instance_id": "new", "gateway_pid": 102, "engine_pid": 202})
+
+
+def test_engine_sequence_count_reads_one_bounded_native_argument(tmp_path):
+    """Read one effective sequence count and reject oversized process arguments.
+
+    Flow: Process arguments supplied → Parse native sequence flag → Return value or reject oversized input
+    """
+    process = tmp_path / "123"
+    process.mkdir()
+    command = process / "cmdline"
+    command.write_bytes(b"python\0-m\0server\0--max-num-seqs\08\0")
+    assert comparison._engine_sequence_count(123, tmp_path) == 8
+    command.write_bytes(b"x" * 65537)
+    with pytest.raises(ValueError, match="exceeds"):
+        comparison._engine_sequence_count(123, tmp_path)
+
+
+def test_service_observation_checks_running_limits(monkeypatch):
+    """Accept matching live capacity and reject a changed gateway slot limit.
+
+    Flow: Live observations supplied → Compare gateway and process limits → Return evidence or reject mismatch
+    """
+    admission = {"max_in_flight": 4, "max_queued": 8, "max_intake": 16,
+                 "max_tokens_in_flight": 32768, "in_flight": 0, "queued": 0,
+                 "reserved_tokens_in_flight": 0}
+    bodies = {
+        "/health": {"ok": True, "process_id": 100, "model": "model",
+                    "admission": admission, "abort_pending": 0},
+        "/ready": {"ready": True},
+        "/_control/info": {"runtime": "vllm", "instance_id": "engine-instance",
+                           "engine_version": "0.30.0", "process_id": 200, "active": {}},
+    }
+
+    class Response:
+        def __init__(self, value):
+            self.value = value
+            self.content = json.dumps(value).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self, chunk_size):
+            assert chunk_size == 8192
+            yield self.content
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def stream(self, method, url):
+            assert method == "GET"
+            return Response(next(value for suffix, value in bodies.items() if url.endswith(suffix)))
+
+    cfg = SimpleNamespace(host="127.0.0.1", port=8000, runtime="vllm",
+                          model={"port": 8001, "logical_name": "model", "max_num_seqs": 4},
+                          admission=SimpleNamespace(max_in_flight=4, max_queued=8,
+                                                    max_intake=16, max_tokens_in_flight=32768))
+    monkeypatch.setattr(comparison.httpx, "Client", lambda timeout: Client())
+    monkeypatch.setattr(comparison, "_engine_sequence_count", lambda process_id: 4)
+    observed = comparison._service_observations(cfg, "0.30.0")
+    assert observed["engine_max_num_seqs"] == 4
+    admission["max_in_flight"] = 8
+    with pytest.raises(RuntimeError, match="identity-matched"):
+        comparison._service_observations(cfg, "0.30.0")
 
 
 def test_checked_suite_rebuilds_runs_and_rejects_external_raw_paths(tmp_path, monkeypatch):
@@ -245,6 +412,20 @@ def test_selected_values_includes_decode_heavy_case_metrics():
     assert selected["sequential.cases.short-prefill-long-decode.completion_tokens.sum"] == 256
     assert selected["concurrent.cases.short-prefill-long-decode.total_ms.p50"] == 900.0
     assert selected["concurrent.cases.short-prefill-long-decode.completion_tokens.sum"] == 256
+
+
+def test_selected_values_uses_capacity_throughput_and_latency():
+    """Select the primary capacity rate and its latency tradeoff.
+
+    Flow: Capacity aggregate supplied → Read selected medians → Return comparison values
+    """
+    suite = {"aggregate": {"capacity": {
+        "throughput.output_tokens_per_s": {"median": 120.0},
+        "metrics.total_ms.p90": {"median": 800.0},
+    }}}
+    values = comparison._selected_values(suite)
+    assert values["capacity.throughput.output_tokens_per_s"] == 120.0
+    assert values["capacity.metrics.total_ms.p90"] == 800.0
 
 
 def test_compare_command_returns_one_for_invalid_evidence(monkeypatch, capsys):
