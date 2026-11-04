@@ -48,6 +48,94 @@ def test_engine_experiment_settings_use_strict_types():
         check_engine_settings(dict(model, ignored_experiment_flag=True))
 
 
+def test_prefill_settings_require_supported_types_and_sequence_capacity():
+    """Check exact types, the sequence lower bound, and context-independent budgets."""
+    model = dict(load_service_config("configs/service.yaml").model)
+    model["max_num_seqs"] = 8
+    model["max_model_len"] = 4096
+    model["max_num_batched_tokens"] = 8192
+    model["enable_chunked_prefill"] = True
+    check_engine_settings(model)
+    for value in (True, 0, -1, 7, 2048.0, "2048", float("inf"), float("nan")):
+        invalid = dict(model, max_num_batched_tokens=value)
+        with pytest.raises(ValueError, match="max_num_batched_tokens"):
+            check_engine_settings(invalid)
+    for value in (1, "true", None):
+        invalid = dict(model, enable_chunked_prefill=value)
+        with pytest.raises(ValueError, match="enable_chunked_prefill"):
+            check_engine_settings(invalid)
+
+
+def test_vllm_prefill_flags_are_explicit_and_optional():
+    """Map explicit prefill settings and retain the legacy command when absent."""
+    model = dict(load_service_config("configs/service.yaml").model)
+    legacy = build_server_command(dict(model), "/engine/python")
+    assert "--max-num-batched-tokens" not in legacy
+    assert "--enable-chunked-prefill" not in legacy
+    assert "--no-enable-chunked-prefill" not in legacy
+
+    model.update(max_num_batched_tokens=512, enable_chunked_prefill=True)
+    enabled = build_server_command(dict(model), "/engine/python")
+    assert enabled[enabled.index("--max-num-batched-tokens") + 1] == "512"
+    assert enabled.count("--enable-chunked-prefill") == 1
+    assert "--no-enable-chunked-prefill" not in enabled
+
+    model["enable_chunked_prefill"] = False
+    disabled = build_server_command(dict(model), "/engine/python")
+    assert disabled.count("--no-enable-chunked-prefill") == 1
+    assert "--enable-chunked-prefill" not in disabled
+
+
+def test_standalone_vllm_forwards_only_explicit_prefill_fields(monkeypatch):
+    """Forward explicit scheduler settings to standalone vLLM without changing defaults."""
+    import sys
+    from types import ModuleType
+
+    from runtimes.vllm.serve import load_model
+
+    calls = []
+    module = ModuleType("vllm")
+    module.LLM = lambda **kwargs: calls.append(kwargs) or "engine"
+    monkeypatch.setitem(sys.modules, "vllm", module)
+    cfg = dict(load_service_config("configs/service.yaml").model)
+    cfg.update(max_num_batched_tokens=512, enable_chunked_prefill=False)
+    original_path = cfg["model_path"]
+    assert load_model(cfg) == "engine"
+    assert calls[-1]["max_num_batched_tokens"] == 512
+    assert calls[-1]["enable_chunked_prefill"] is False
+    assert cfg["model_path"] == original_path
+
+    cfg.pop("max_num_batched_tokens")
+    cfg.pop("enable_chunked_prefill")
+    load_model(cfg)
+    assert "max_num_batched_tokens" not in calls[-1]
+    assert "enable_chunked_prefill" not in calls[-1]
+
+
+def test_sglang_rejects_vllm_prefill_settings_in_both_paths():
+    """Reject vLLM-only settings before SGLang command construction or engine import."""
+    from runtimes.sglang.serve import load_model
+
+    model = dict(load_service_config("configs/service.sglang.yaml").model)
+    model["max_num_batched_tokens"] = 512
+    for check in (check_engine_settings, build_sglang_server_command, load_model):
+        with pytest.raises(ValueError, match="only by vLLM"):
+            check(dict(model))
+
+
+def test_launch_spec_records_explicit_prefill_settings(monkeypatch):
+    """Keep requested scheduler settings in launch evidence."""
+    import runtimes.settings as settings
+
+    monkeypatch.setattr(settings.subprocess, "run", lambda *args, **kwargs:
+                       SimpleNamespace(stdout="0.30.0\n"))
+    cfg = dict(load_service_config("configs/service.yaml").model)
+    cfg.update(max_num_batched_tokens=1024, enable_chunked_prefill=True)
+    spec = build_launch_spec("vllm", cfg, "/engine/python")
+    assert spec["settings"]["max_num_batched_tokens"] == 1024
+    assert spec["settings"]["enable_chunked_prefill"] is True
+
+
 def test_capacity_points_map_matching_native_sequence_limits():
     """Map each planned capacity point to equal gateway and native sequence limits.
 

@@ -63,6 +63,12 @@ def load_model(cfg: dict) -> Any:
     assigned → Engine created
     If engine library is absent: Raise RuntimeError
     """
+    prefill_fields = ("max_num_batched_tokens", "enable_chunked_prefill")
+    if any(key in cfg for key in prefill_fields):
+        from runtimes.settings import check_engine_settings
+        checked = dict(cfg)
+        checked.setdefault("runtime", "vllm")
+        check_engine_settings(checked)
     try:
         from vllm import LLM
     except ImportError as e:  # pragma: no cover - needs GPU container
@@ -70,13 +76,18 @@ def load_model(cfg: dict) -> Any:
             "vLLM is not installed on this host. Run inside WSL2/Docker "
             "(see runtimes/vllm/requirements.txt)."
         ) from e
-    return LLM(
+    kwargs = dict(
         model=cfg["model_path"],
         dtype=cfg.get("dtype", "bfloat16"),
         gpu_memory_utilization=cfg.get("gpu_memory_utilization", 0.85),
         max_model_len=cfg.get("max_model_len", 4096),
         tensor_parallel_size=cfg.get("tensor_parallel_size", 1),
     )
+    if "max_num_batched_tokens" in cfg:
+        kwargs["max_num_batched_tokens"] = cfg["max_num_batched_tokens"]
+    if "enable_chunked_prefill" in cfg:
+        kwargs["enable_chunked_prefill"] = cfg["enable_chunked_prefill"]
+    return LLM(**kwargs)
 
 
 def generate(
@@ -148,6 +159,11 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
                "--gpu-memory-utilization", str(cfg.get("gpu_memory_utilization", 0.85)),
                "--max-model-len", str(cfg.get("max_model_len", 4096)),
                "--tensor-parallel-size", "1", "--max-num-seqs", str(cfg.get("max_num_seqs", 2))]
+    if "max_num_batched_tokens" in cfg:
+        command.extend(("--max-num-batched-tokens", str(cfg["max_num_batched_tokens"])))
+    if "enable_chunked_prefill" in cfg:
+        command.append("--enable-chunked-prefill" if cfg["enable_chunked_prefill"]
+                       else "--no-enable-chunked-prefill")
     if cfg.get("enforce_eager", True):
         command.append("--enforce-eager")
     return command

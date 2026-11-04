@@ -21,6 +21,203 @@ def _capacity_settings(sequences: int, tokens: int = 32768) -> tuple[dict, dict]
             {"max_num_seqs": sequences})
 
 
+def _prefill_settings(budget: int = 2048) -> tuple[dict, dict]:
+    service = {
+        "admission": {"max_in_flight": 8, "max_queued": 8, "max_intake": 16,
+                      "max_tokens_in_flight": 32768, "max_queue_wait_s": 30.0},
+        "timeouts": {"total_budget_s": 60.0, "max_total_s": 60.0, "allow_override": True},
+        "request": {"max_output_tokens": 512},
+    }
+    engine = {"runtime": "vllm", "max_num_seqs": 8, "max_model_len": 4096,
+              "dtype": "bfloat16", "gpu_memory_utilization": 0.85,
+              "enforce_eager": False, "max_num_batched_tokens": budget,
+              "enable_chunked_prefill": True}
+    return service, engine
+
+
+def test_version_three_prefill_treatment_changes_only_the_budget():
+    """Accept one token-budget difference and reject changes to fixed controls."""
+    old_service, old_engine = _prefill_settings(2048)
+    new_service, new_engine = _prefill_settings(1024)
+    comparison._check_treatment(
+        3, "treatment", "chunked_prefill_budget",
+        {"engine.max_num_batched_tokens": (2048, 1024)},
+        old_service, new_service, old_engine, new_engine)
+    comparison._check_treatment(
+        3, "control", "chunked_prefill_budget", {},
+        old_service, old_service, old_engine, old_engine)
+    with pytest.raises(ValueError, match="max_num_batched_tokens only"):
+        comparison._check_treatment(
+            3, "treatment", "chunked_prefill_budget",
+            {"engine.max_num_batched_tokens": (2048, 1024),
+             "engine.dtype": ("bfloat16", "float16")},
+            old_service, new_service, old_engine, new_engine)
+    wrong = dict(new_engine, enable_chunked_prefill=False)
+    with pytest.raises(ValueError, match="fixed Idea 6"):
+        comparison._check_treatment(
+            3, "treatment", "chunked_prefill_budget",
+            {"engine.max_num_batched_tokens": (2048, 1024)},
+            old_service, new_service, old_engine, wrong)
+    with pytest.raises(ValueError, match="chunked prefill budget"):
+        comparison._check_treatment(
+            3, "control", "token_budget", {},
+            old_service, old_service, old_engine, old_engine)
+
+
+def test_version_three_recipe_uses_prefill_workload_loader(tmp_path, monkeypatch):
+    """Load version three recipes through the dedicated prefill workload boundary."""
+    paths = {name: tmp_path / name for name in (
+        "baseline.yaml", "candidate.yaml", "workload.yaml", "source.yaml",
+        "engine-a.yaml", "engine-b.yaml")}
+    for path in paths.values():
+        path.write_text("value: true\n")
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(yaml.safe_dump({
+        "version": 3, "mode": "treatment", "study": "chunked_prefill_budget", "pairs": 3,
+        "baseline_service": str(paths["baseline.yaml"]),
+        "candidate_service": str(paths["candidate.yaml"]), "suite": str(paths["workload.yaml"]),
+    }))
+    old_service, old_engine = _prefill_settings(2048)
+    new_service, new_engine = _prefill_settings(1024)
+    monkeypatch.setattr(comparison, "_inside", lambda path, root: True)
+    monkeypatch.setattr(comparison, "_normal_service", lambda path: (
+        (old_service, old_engine, paths["engine-a.yaml"])
+        if path.name == "baseline.yaml" else
+        (new_service, new_engine, paths["engine-b.yaml"])))
+    loaded = []
+    monkeypatch.setattr(comparison, "load_prefill_workload",
+                        lambda path: loaded.append(path) or {"source_suite": str(paths["source.yaml"])})
+
+    recipe = comparison.load_recipe(recipe_path)
+
+    assert recipe["study"] == "chunked_prefill_budget"
+    assert set(recipe["differences"]) == {"engine.max_num_batched_tokens"}
+    assert loaded == [paths["workload.yaml"]]
+
+
+
+def test_version_three_selected_values_contains_prefill_metrics():
+    """Select every declared prefill metric for paired comparison."""
+    aggregate = {
+        name: {"median": index + 1}
+        for index, name in enumerate(comparison.PREFILL_METRICS)
+    }
+
+    selected = comparison._selected_values({"aggregate": {"prefill": aggregate}})
+
+    assert set(selected) == {f"prefill.{name}" for name in comparison.PREFILL_METRICS}
+    assert selected["prefill.decode_max_chunk_gap_ms.p90"] is not None
+
+
+def test_version_three_collect_dispatches_prefill_suite(tmp_path, monkeypatch):
+    """Dispatch a prepared version three leg to the prefill runner and validator."""
+    phase2 = tmp_path / "phase2"
+    campaign_dir = phase2 / "artifacts" / "campaign"
+    leg_dir = campaign_dir / "legs" / "pair-01-A"
+    campaign_dir.mkdir(parents=True)
+    leg_dir.mkdir(parents=True)
+    suite_snapshot = campaign_dir / "inputs" / "suite.yaml"
+    service_path = campaign_dir / "service.yaml"
+    suite_snapshot.parent.mkdir()
+    suite_snapshot.write_text("version: 1\n", encoding="utf-8")
+    service_path.write_text("service: {}\n", encoding="utf-8")
+    leg = {
+        "id": "pair-01-A", "pair": 1, "condition": "A", "status": "prepared",
+        "directory": str(leg_dir), "service_config": str(service_path),
+        "suite_snapshot": str(suite_snapshot),
+        "launch": {"engine_version": "0.30.0"},
+    }
+    manifest = {
+        "campaign_id": "campaign-1", "recipe_version": 3,
+        "study": "chunked_prefill_budget", "mode": "treatment",
+        "status": "prepared", "legs": [leg],
+    }
+    (campaign_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(comparison, "PHASE2", phase2)
+    monkeypatch.setattr(comparison, "ROOT", tmp_path)
+    monkeypatch.setattr(comparison, "_verify_leg_inputs", lambda *args: None)
+    monkeypatch.setattr(comparison, "_verify_recipe_snapshot", lambda *args: None)
+    monkeypatch.setattr(comparison, "_require_fresh_service", lambda *args: None)
+    monkeypatch.setattr(comparison, "load_service_config", lambda path: object())
+    monkeypatch.setattr(comparison, "_conditions", lambda: {"gpu": {"temp_c": 45}})
+    identity = {"gateway_pid": 101, "engine_pid": 202, "instance_id": "a" * 32}
+    monkeypatch.setattr(comparison, "_service_observations", lambda *args: dict(identity))
+    calls = []
+
+    async def run(source, *, label, service_config, output_dir):
+        calls.append((source, label, service_config, output_dir))
+        result = Path(output_dir) / "run-1"
+        result.mkdir(parents=True)
+        (result / "suite.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+        return result
+
+    validated = []
+    monkeypatch.setattr(comparison, "run_prefill_suite", run)
+    monkeypatch.setattr(comparison, "check_prefill_suite",
+                        lambda run_dir, root: validated.append((run_dir, root)) or {})
+    result = comparison.collect_leg(campaign_dir, "pair-01-A")
+
+    assert result == Path(calls[0][3]) / "run-1"
+    assert calls[0][:3] == (str(suite_snapshot), "pair-01-A", str(service_path))
+    assert validated == [(result, campaign_dir)]
+    saved = json.loads((campaign_dir / "manifest.json").read_text())
+    assert saved["legs"][0]["status"] == "completed"
+
+def test_version_three_prepare_freezes_all_workload_inputs(tmp_path, monkeypatch):
+    """Snapshot the source suite and workload config with each prepared version-three leg."""
+    monkeypatch.setattr(comparison, "ROOT", tmp_path)
+    monkeypatch.setattr(comparison, "PHASE2", tmp_path)
+    monkeypatch.setattr(comparison, "ARTIFACT_ROOT", tmp_path / "artifacts")
+    source_suite = tmp_path / "source-suite.yaml"
+    source_suite.write_text("version: 1\n")
+    workload_config = tmp_path / "workload.yaml"
+    workload_config.write_text("version: 1\n")
+    engine_paths = [tmp_path / "engine-a.yaml", tmp_path / "engine-b.yaml"]
+    old_service, old_engine = _prefill_settings(2048)
+    new_service, new_engine = _prefill_settings(1024)
+    for path, engine in zip(engine_paths, (old_engine, new_engine)):
+        path.write_text(yaml.safe_dump({"runtime": "vllm", **engine}))
+    service_paths = [tmp_path / "baseline.yaml", tmp_path / "candidate.yaml"]
+    service_data = {
+        "service": {"host": "127.0.0.1", "port": 8000, "workers": 1},
+        "backend": {"runtime": "vllm", "config": "engine.yaml", "base_url": "http://127.0.0.1:8001/v1"},
+        **old_service,
+    }
+    for path in service_paths:
+        path.write_text(yaml.safe_dump(service_data))
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(yaml.safe_dump({
+        "version": 3, "mode": "treatment", "study": "chunked_prefill_budget", "pairs": 3,
+        "baseline_service": str(service_paths[0]), "candidate_service": str(service_paths[1]),
+        "suite": str(workload_config),
+    }))
+    cases = [{"case_id": "decode-1", "prompt": "x", "max_tokens": 1, "priority": 1,
+              "role": "decode", "wave": 1}]
+    workload = {"version": 1, "source_suite": str(source_suite), "source_hash": "a" * 64,
+                "controls": {}, "cases": cases, "waves": [["decode-1"]],
+                "warmup_cases": [{"case_id": "warmup-1", "prompt": "y", "max_tokens": 1,
+                                  "priority": 1, "role": "warmup"}]}
+    monkeypatch.setattr(comparison, "load_prefill_workload", lambda path: workload)
+    monkeypatch.setattr(comparison, "_normal_service", lambda path: (
+        (old_service, old_engine, engine_paths[0]) if path == service_paths[0]
+        else (new_service, new_engine, engine_paths[1])))
+    monkeypatch.setattr(comparison, "load_service_config", lambda path:
+                        SimpleNamespace(runtime="vllm", model=old_engine))
+    monkeypatch.setattr(comparison, "build_launch_spec", lambda runtime, cfg, interpreter: {
+        "runtime": runtime, "engine_version": "0.30.0", "command": [str(interpreter), "engine"]})
+
+    folder = comparison.prepare_comparison(recipe_path)
+
+    manifest = json.loads((folder / "manifest.json").read_text())
+    assert Path(manifest["workload_config_snapshot"]).read_text() == workload_config.read_text()
+    assert Path(manifest["source_suite_snapshot"]).read_text() == source_suite.read_text()
+    for leg in manifest["legs"]:
+        assert set(leg["input_hashes"]) == {
+            "suite", "engine", "service", "launch", "workload_config", "source_suite"}
+        comparison._verify_leg_inputs(manifest, leg, folder)
+    comparison._verify_recipe_snapshot(manifest, folder)
+
+
 def test_recipe_checks_current_control_and_pair_order():
     """Accept the checked-in A/A control and produce its two legs.
 

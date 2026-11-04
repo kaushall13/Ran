@@ -24,6 +24,7 @@ import yaml
 from benchmark.stress_suite import _wait_ready, load_stress_config, start_services, stop_services
 from inference.config import ROOT, load_service_config
 from runtimes.settings import build_launch_spec
+from runtimes.vllm.readback import read_vllm_scheduler_settings
 from telemetry.environment import capture_power_state, hash_config
 from telemetry.gpu import sample_during_run, sample_gpu
 
@@ -212,6 +213,13 @@ async def measure_startup(
         evidence["launch_to_gateway_ready_s"] = max(
             0.0, evidence["ready_monotonic_s"] - evidence["launch_monotonic_s"])
         evidence["ready_identity"] = identity
+        if {"max_num_batched_tokens", "enable_chunked_prefill"} <= set(service.model):
+            running = read_vllm_scheduler_settings(processes["engine"].pid)
+            expected = {name: service.model[name] for name in (
+                "max_num_seqs", "max_num_batched_tokens", "enable_chunked_prefill")}
+            if running != expected:
+                raise RuntimeError("running engine scheduler settings differ from the service configuration")
+            evidence["running_scheduler_settings"] = running
         smoke_task = asyncio.create_task(_smoke_request(service))
         evidence["smoke"] = await _result_or_sample_failure(smoke_task, sampler)
         evidence["host_after"] = _host_conditions()

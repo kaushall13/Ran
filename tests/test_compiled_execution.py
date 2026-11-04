@@ -106,6 +106,40 @@ def test_startup_failure_saves_reason_and_stops_without_unowned_processes(tmp_pa
     assert all(process.returncode is None for process in processes.values())
 
 
+def test_startup_records_effective_prefill_settings(tmp_path, monkeypatch):
+    """Require live scheduler arguments to match the requested startup settings."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(compiled_execution, "ROOT", root)
+    _install_startup_fakes(monkeypatch, root / "artifacts")
+    for name in compiled_execution.COMPILE_DISABLE_CONTROLS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(compiled_execution, "read_vllm_scheduler_settings", lambda pid: {
+        "max_num_seqs": 8, "max_num_batched_tokens": 512,
+        "enable_chunked_prefill": True,
+    })
+    source = Path("configs/service.yaml").read_text()
+    source = source.replace("max_num_seqs: 2", "max_num_seqs: 8")
+    source = source.replace("max_in_flight: 2", "max_in_flight: 8")
+    engine = Path("runtimes/vllm/configs/qwen3.5-0.8b.yaml").read_text()
+    engine = engine.replace("max_num_seqs: 2", "max_num_seqs: 8")
+    engine += "max_num_batched_tokens: 512\nenable_chunked_prefill: true\n"
+    engine_path = tmp_path / "engine.yaml"
+    engine_path.write_text(engine)
+    service = source.replace("runtimes/vllm/configs/qwen3.5-0.8b.yaml", str(engine_path))
+    service_path = root / "service.yaml"
+    service_path.write_text(service)
+    result = asyncio.run(compiled_execution.measure_startup(
+        service_path, root / "artifacts" / "evidence" / "prefill-startup",
+        root / "artifacts" / "cache" / "prefill-startup", timeout_s=30))
+    evidence = json.loads(Path(result["startup_json"]).read_text())
+    assert result["status"] == "completed"
+    assert evidence["running_scheduler_settings"] == {
+        "max_num_seqs": 8, "max_num_batched_tokens": 512,
+        "enable_chunked_prefill": True,
+    }
+
+
 def test_startup_rejects_paths_outside_phase2_artifacts(tmp_path, monkeypatch):
     """Reject output paths that escape the selected artifact root.
 

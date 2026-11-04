@@ -27,6 +27,9 @@ import yaml
 
 from benchmark.capacity_suite import check_capacity_suite, load_capacity_workload, run_capacity_suite
 from benchmark.idea_suite import aggregate_runs, compare_suites, load_suite, read_json, run_suite, summarize_run
+from benchmark.prefill_suite import (
+    check_prefill_suite, load_prefill_workload, read_prefill_settings, run_prefill_suite,
+)
 from inference.config import ROOT, load_service_config
 from runtimes.settings import build_launch_spec
 from telemetry.environment import capture_power_state, hash_config
@@ -37,6 +40,7 @@ ARTIFACT_ROOT = PHASE2 / "artifacts"
 MAX_RECIPE_BYTES = 1024 * 1024
 VERSION_ONE_FIELDS = {"version", "mode", "baseline_service", "candidate_service", "suite", "pairs"}
 CAPACITY_STUDIES = {"sequence_capacity", "token_budget"}
+PREFILL_STUDY = "chunked_prefill_budget"
 SELECTED_METRICS = {
     "sequential": ("metrics.total_ms.p50", "metrics.first_output_ms.p50"),
     "concurrent": ("throughput.output_tokens_per_s", "metrics.total_ms.p50",
@@ -55,6 +59,12 @@ CAPACITY_METRICS = (
     "metrics.queue_wait_ms.p50", "metrics.queue_wait_ms.p90",
     "metrics.upstream_ms.p50", "metrics.upstream_ms.p90",
     "metrics.completion_tokens.sum", "hardware.used_mib.max",
+)
+PREFILL_METRICS = (
+    "long_prompt_first_output_ms.p50", "long_prompt_first_output_ms.p90",
+    "decode_max_chunk_gap_ms.p50", "decode_max_chunk_gap_ms.p90",
+    "decode_total_ms.p50", "decode_total_ms.p90",
+    "active_wave_output_tokens_per_s", "suite_wall_output_tokens_per_s", "output_tokens",
 )
 
 
@@ -142,6 +152,36 @@ def _check_treatment(version: int, mode: str, study: str | None,
         for service, engine in ((old_service, old_engine), (new_service, new_engine)):
             if service.get("admission", {}).get("max_in_flight") != engine.get("max_num_seqs"):
                 raise ValueError("admission slots must equal engine sequence capacity")
+    if version == 3:
+        if study != PREFILL_STUDY:
+            raise ValueError("version 3 requires the chunked prefill budget study")
+        for service, engine in ((old_service, old_engine), (new_service, new_engine)):
+            admission = service.get("admission", {})
+            timeouts = service.get("timeouts", {})
+            request = service.get("request", {})
+            if (engine.get("runtime") != "vllm" or engine.get("max_num_seqs") != 8
+                    or engine.get("max_model_len") != 4096 or engine.get("dtype") != "bfloat16"
+                    or engine.get("gpu_memory_utilization") != 0.85
+                    or engine.get("enforce_eager") is not False
+                    or type(engine.get("max_num_batched_tokens")) is not int
+                    or engine["max_num_batched_tokens"] < 8
+                    or engine.get("enable_chunked_prefill") is not True
+                    or admission.get("max_in_flight") != 8 or admission.get("max_queued") != 8
+                    or admission.get("max_intake") != 16
+                    or admission.get("max_tokens_in_flight") != 32768
+                    or admission.get("max_queue_wait_s") != 30.0
+                    or timeouts.get("total_budget_s") != 60.0
+                    or timeouts.get("max_total_s") != 60.0
+                    or timeouts.get("allow_override") is not True
+                    or request.get("max_output_tokens") != 512):
+                raise ValueError("prefill settings must keep the fixed Idea 6 service controls")
+        if mode == "control":
+            if differences:
+                raise ValueError("control configurations must be identical")
+            return
+        if set(differences) != {"engine.max_num_batched_tokens"}:
+            raise ValueError("prefill treatment must change max_num_batched_tokens only")
+        return
     if mode == "control":
         if differences:
             raise ValueError("control configurations must be identical")
@@ -171,11 +211,13 @@ def load_recipe(path: str | Path) -> dict:
     recipe = _read_yaml(source)
     version = recipe.get("version")
     required = VERSION_ONE_FIELDS if version == 1 else VERSION_ONE_FIELDS | {"study"}
-    if type(version) is not int or version not in (1, 2) or set(recipe) != required:
+    if type(version) is not int or version not in (1, 2, 3) or set(recipe) != required:
         raise ValueError("recipe must contain a supported version and its required fields")
     study = recipe.get("study")
     if version == 2 and study not in CAPACITY_STUDIES:
         raise ValueError("version 2 requires a supported capacity study")
+    if version == 3 and study != PREFILL_STUDY:
+        raise ValueError("version 3 requires the chunked prefill budget study")
     mode, pairs = recipe["mode"], recipe["pairs"]
     if mode not in ("control", "treatment"):
         raise ValueError("mode must be control or treatment")
@@ -196,8 +238,10 @@ def load_recipe(path: str | Path) -> dict:
     _check_treatment(version, mode, study, diffs, old_service, new_service, old_engine, new_engine)
     if version == 1:
         load_suite(paths["suite"])
-    else:
+    elif version == 2:
         load_capacity_workload(paths["suite"])
+    else:
+        load_prefill_workload(paths["suite"])
     return {**recipe, "source": str(source), "paths": {key: str(value) for key, value in paths.items()},
             "old_engine_path": str(old_engine_path), "new_engine_path": str(new_engine_path),
             "differences": {key: list(value) for key, value in diffs.items()},
@@ -223,10 +267,22 @@ def prepare_comparison(config_path: str | Path) -> Path:
     folder.mkdir(exist_ok=False)
     (folder / "inputs").mkdir()
     suite_snapshot = folder / "inputs" / "suite.yaml"
+    workload_config_snapshot = source_suite_snapshot = None
     if recipe["version"] == 1:
         suite_snapshot.write_bytes(Path(recipe["paths"]["suite"]).read_bytes())
-    else:
+    elif recipe["version"] == 2:
         workload = load_capacity_workload(recipe["paths"]["suite"])
+        suite_snapshot.write_text(yaml.safe_dump(workload, sort_keys=False), encoding="utf-8")
+    else:
+        workload = load_prefill_workload(recipe["paths"]["suite"])
+        workload_config_snapshot = folder / "inputs" / "workload-config.yaml"
+        workload_config_snapshot.write_bytes(Path(recipe["paths"]["suite"]).read_bytes())
+        source_suite = Path(workload["source_suite"]).resolve()
+        if not source_suite.is_file() or not _inside(source_suite, ROOT.resolve()):
+            raise ValueError("prefill source suite must remain inside the repository")
+        source_suite_snapshot = folder / "inputs" / "source-suite.yaml"
+        source_suite_snapshot.write_bytes(source_suite.read_bytes())
+        workload["source_suite"] = str(source_suite_snapshot)
         suite_snapshot.write_text(yaml.safe_dump(workload, sort_keys=False), encoding="utf-8")
     legs = []
     for number, condition in _condition_order(recipe):
@@ -252,6 +308,11 @@ def prepare_comparison(config_path: str | Path) -> Path:
             "service": _file_hash(service_target),
             "launch": _file_hash(leg_dir / "launch.json"),
         }
+        if recipe["version"] == 3:
+            input_hashes.update({
+                "workload_config": _file_hash(workload_config_snapshot),
+                "source_suite": _file_hash(source_suite_snapshot),
+            })
         legs.append({"id": leg_id, "pair": number, "condition": condition, "status": "prepared",
                      "directory": str(leg_dir), "service_config": str(service_target),
                      "suite_snapshot": str(suite_snapshot), "launch": spec,
@@ -264,7 +325,14 @@ def prepare_comparison(config_path: str | Path) -> Path:
                 "recipe_version": recipe["version"], "study": recipe.get("study"),
                 "mode": recipe["mode"], "recipe": str(recipe_copy), "recipe_hash": hash_config(recipe),
                 "recipe_file_hash": _file_hash(recipe_copy),
-                "source_suite_hash": recipe["suite_hash"], "suite_hash": _file_hash(suite_snapshot),
+                "source_suite_hash": (_file_hash(source_suite_snapshot)
+                                      if source_suite_snapshot else recipe["suite_hash"]),
+                "suite_hash": _file_hash(suite_snapshot),
+                "workload_config_snapshot": (str(workload_config_snapshot)
+                                              if workload_config_snapshot else None),
+                "source_suite_snapshot": (str(source_suite_snapshot) if source_suite_snapshot else None),
+                "workload_config_hash": (_file_hash(workload_config_snapshot)
+                                         if workload_config_snapshot else None),
                 "differences": recipe["differences"],
                 "legs": legs, "comparisons": None}
     _atomic_json(folder / "manifest.json", campaign)
@@ -285,6 +353,15 @@ def _campaign_lock(folder: Path):
         stream.close()
 
 
+def _verify_recipe_snapshot(campaign: dict, folder: Path) -> None:
+    if campaign.get("recipe_version", 1) == 1:
+        return
+    recipe_path = Path(campaign.get("recipe", "")).resolve()
+    if (not _inside(recipe_path, folder.resolve()) or not recipe_path.is_file()
+            or _file_hash(recipe_path) != campaign.get("recipe_file_hash")):
+        raise ValueError("campaign recipe snapshot is missing or changed")
+
+
 def _verify_leg_inputs(campaign: dict, leg: dict, folder: Path) -> None:
     """Verify frozen campaign files before collection or comparison.
 
@@ -297,11 +374,21 @@ def _verify_leg_inputs(campaign: dict, leg: dict, folder: Path) -> None:
         "service": Path(leg.get("service_config", "")).resolve(),
         "launch": (Path(leg.get("directory", "")) / "launch.json").resolve(),
     }
+    if campaign.get("recipe_version") == 3:
+        paths.update({
+            "workload_config": Path(campaign.get("workload_config_snapshot", "")).resolve(),
+            "source_suite": Path(campaign.get("source_suite_snapshot", "")).resolve(),
+        })
     if (not isinstance(hashes, dict) or set(hashes) != set(paths)
             or any(not _inside(path, folder.resolve()) or not path.is_file() for path in paths.values())
             or any(_file_hash(path) != hashes[name] for name, path in paths.items())
             or hashes["suite"] != campaign.get("suite_hash")):
         raise ValueError("campaign input snapshot is missing or changed")
+    if campaign.get("recipe_version") == 3 and (
+        hashes["workload_config"] != campaign.get("workload_config_hash")
+        or hashes["source_suite"] != campaign.get("source_suite_hash")
+    ):
+        raise ValueError("campaign workload source snapshot is missing or changed")
 
 
 def _engine_sequence_count(process_id: int, proc_root: Path = Path("/proc")) -> int:
@@ -371,6 +458,9 @@ def _service_observations(cfg, expected_version: str) -> dict:
     observed_admission = {key: admission.get(key) for key in expected_admission}
     engine_pid = e.get("process_id")
     engine_sequences = _engine_sequence_count(engine_pid)
+    prefill_settings = (read_prefill_settings(cfg, engine_pid)
+                       if "max_num_batched_tokens" in cfg.model
+                       or "enable_chunked_prefill" in cfg.model else None)
     idle = (r.get("ready") is True and h.get("ok") is True
             and admission.get("in_flight") == 0 and admission.get("queued") == 0
             and admission.get("reserved_tokens_in_flight") == 0
@@ -381,11 +471,16 @@ def _service_observations(cfg, expected_version: str) -> dict:
             or observed_admission != expected_admission
             or engine_sequences != cfg.model.get("max_num_seqs", 2)):
         raise RuntimeError("gateway or engine is not ready, idle, or identity-matched")
-    return {"gateway_pid": h.get("process_id"), "engine_pid": engine_pid,
-            "runtime": e.get("runtime"), "engine_version": e.get("engine_version"),
-            "instance_id": e.get("instance_id"), "idle": idle,
-            "admission": observed_admission, "engine_max_num_seqs": engine_sequences,
-            "readback": {"admission": "gateway /health", "engine_max_num_seqs": f"/proc/{engine_pid}/cmdline"}}
+    result = {"gateway_pid": h.get("process_id"), "engine_pid": engine_pid,
+              "runtime": e.get("runtime"), "engine_version": e.get("engine_version"),
+              "instance_id": e.get("instance_id"), "idle": idle,
+              "admission": observed_admission, "engine_max_num_seqs": engine_sequences,
+              "readback": {"admission": "gateway /health",
+                           "engine_max_num_seqs": f"/proc/{engine_pid}/cmdline"}}
+    if prefill_settings is not None:
+        result["engine_prefill_settings"] = prefill_settings
+        result["readback"]["engine_prefill_settings"] = f"/proc/{engine_pid}/cmdline"
+    return result
 
 
 def _leg_instance_id(leg: dict) -> str | None:
@@ -455,8 +550,10 @@ def collect_leg(campaign_dir: str | Path, leg_id: str) -> Path:
         if pending is None or pending["id"] != leg_id or pending["status"] != "prepared":
             raise ValueError("collect legs in the saved order, once each")
         leg = pending
-        if campaign.get("recipe_version", 1) == 2:
+        if campaign.get("recipe_version", 1) >= 2:
             _verify_leg_inputs(campaign, leg, folder)
+        if campaign.get("recipe_version", 1) == 3:
+            _verify_recipe_snapshot(campaign, folder)
         cfg = load_service_config(leg["service_config"])
         conditions, before = _conditions(), _service_observations(cfg, leg["launch"]["engine_version"])
         _require_fresh_service(campaign, before)
@@ -476,6 +573,11 @@ def collect_leg(campaign_dir: str | Path, leg_id: str) -> Path:
                 run_dir = asyncio.run(run_capacity_suite(
                     leg["suite_snapshot"], label=leg_id, service_config=leg["service_config"],
                     output_dir=str(Path(leg["directory"]) / "benchmark")))
+            elif campaign.get("recipe_version", 1) == 3:
+                run_dir = asyncio.run(run_prefill_suite(
+                    leg["suite_snapshot"], label=leg_id, service_config=leg["service_config"],
+                    output_dir=str(Path(leg["directory"]) / "benchmark")))
+                check_prefill_suite(run_dir, folder)
             else:
                 run_dir = asyncio.run(run_suite(
                     leg["suite_snapshot"], label=leg_id, service_config=leg["service_config"],
@@ -557,6 +659,13 @@ def _checked_suite(run_dir: Path, campaign_dir: Path) -> dict:
 
 def _selected_values(suite: dict) -> dict[str, float | int | None]:
     values = {}
+    if "prefill" in suite.get("aggregate", {}):
+        metrics = suite["aggregate"]["prefill"]
+        for name in PREFILL_METRICS:
+            stat = metrics.get(name, {})
+            value = stat.get("median") if isinstance(stat, dict) else None
+            values[f"prefill.{name}"] = value if type(value) in (int, float) else None
+        return values
     if "capacity" in suite.get("aggregate", {}):
         metrics = suite["aggregate"]["capacity"]
         for name in CAPACITY_METRICS:
@@ -655,19 +764,18 @@ def compare_campaign(campaign_dir: str | Path) -> dict:
     if campaign.get("mode") not in ("control", "treatment") or not isinstance(campaign.get("legs"), list):
         raise ValueError("campaign manifest has an invalid mode or leg list")
     version = campaign.get("recipe_version", 1)
-    if (type(version) is not int or version not in (1, 2)
+    if (type(version) is not int or version not in (1, 2, 3)
             or (version == 2 and campaign.get("study") not in CAPACITY_STUDIES)):
+        raise ValueError("campaign manifest has an invalid recipe version or study")
+    if version == 3 and campaign.get("study") != PREFILL_STUDY:
         raise ValueError("campaign manifest has an invalid recipe version or study")
     expected = _condition_order({"mode": campaign.get("mode")})
     actual = [(leg.get("pair"), leg.get("condition")) for leg in campaign.get("legs", [])]
     if actual != expected or any(leg.get("status") != "completed" for leg in campaign["legs"]):
         raise ValueError("campaign has incomplete legs")
     identity_errors = _identity_reasons(campaign["legs"])
-    if version == 2:
-        recipe_path = Path(campaign.get("recipe", "")).resolve()
-        if (not _inside(recipe_path, folder.resolve()) or not recipe_path.is_file()
-                or _file_hash(recipe_path) != campaign.get("recipe_file_hash")):
-            raise ValueError("campaign recipe snapshot is missing or changed")
+    if version >= 2:
+        _verify_recipe_snapshot(campaign, folder)
         for leg in campaign["legs"]:
             _verify_leg_inputs(campaign, leg, folder)
     pairs = []
@@ -681,6 +789,9 @@ def compare_campaign(campaign_dir: str | Path) -> dict:
             if campaign.get("recipe_version", 1) == 2:
                 a = check_capacity_suite(Path(legs["A"]["run_directory"]), folder)
                 b = check_capacity_suite(Path(legs["B"]["run_directory"]), folder)
+            elif campaign.get("recipe_version", 1) == 3:
+                a = check_prefill_suite(Path(legs["A"]["run_directory"]), folder)
+                b = check_prefill_suite(Path(legs["B"]["run_directory"]), folder)
             else:
                 a = _checked_suite(Path(legs["A"]["run_directory"]), folder)
                 b = _checked_suite(Path(legs["B"]["run_directory"]), folder)
