@@ -16,6 +16,7 @@ def test_gpu_fields_and_partial_unavailability(monkeypatch):
 
     Flow: Supply mixed query row → Sample device → Check numeric zero, null power, and device identity
     """
+    monkeypatch.setattr(gpu, "_is_wsl", lambda: False)
     monkeypatch.setattr(gpu, "_smi_query", lambda fields, device_index=0: "200, 8192, 0, 48, [N/A], 999, Example GPU")
     sample = gpu.sample_gpu(1)
     assert sample["device_index"] == 1
@@ -73,6 +74,7 @@ def test_gpu_missing_keeps_null(monkeypatch):
 
     Flow: Disable query result → Read sample and helpers → Check null fields
     """
+    monkeypatch.setattr(gpu, "_is_wsl", lambda: False)
     monkeypatch.setattr(gpu, "_smi_query", lambda *args: None)
     assert gpu.sample_gpu()["utilization_pct"] is None
     assert gpu.get_gpu_util() is None
@@ -166,6 +168,7 @@ def test_gpu_extended_fields_and_throttle_state(monkeypatch):
 
     Flow: Supply extended GPU rows → Sample the device → Check clocks, state, and throttle status
     """
+    monkeypatch.setattr(gpu, "_is_wsl", lambda: False)
     rows = iter([
         "200, 8192, 25, 48, 80, 999, Example GPU, 1200, 1500, 700, P0, 0x0000000000000001",
         "200, 8192, 25, 48, 80, 999, Example GPU, 1200, 1500, 700, P0, 0x0000000000000020",
@@ -178,7 +181,53 @@ def test_gpu_extended_fields_and_throttle_state(monkeypatch):
     assert idle["memory_clock_mhz"] == 700
     assert idle["pstate"] == "P0"
     assert idle["thermal_throttle"] is False
+    assert idle["software_thermal_slowdown"] is False
+    assert idle["hardware_thermal_slowdown"] is False
     assert hot["thermal_throttle"] is True
+    assert hot["software_thermal_slowdown"] is True
+    assert hot["hardware_thermal_slowdown"] is False
+
+
+def test_thermal_scope_allows_only_known_software_slowdown():
+    software = {"thermal_throttle": True, "software_thermal_slowdown": True,
+                "hardware_thermal_slowdown": False}
+    hardware = {"thermal_throttle": True, "software_thermal_slowdown": False,
+                "hardware_thermal_slowdown": True}
+    unknown = {"thermal_throttle": None, "software_thermal_slowdown": None,
+               "hardware_thermal_slowdown": None}
+
+    assert gpu.thermal_throttle_permitted(software, allow_software=True)
+    assert not gpu.thermal_throttle_permitted(software)
+    assert not gpu.thermal_throttle_permitted(hardware, allow_software=True)
+    assert not gpu.thermal_throttle_permitted(unknown, allow_software=True)
+
+
+def test_wsl_gpu_sample_uses_native_windows_driver(monkeypatch):
+    """Use the Windows Subsystem for Linux (WSL) host for thermal state only."""
+    row = "0, 8188, 0, 43, 18.65, 592.82, Example GPU, 2250, 2250, 6000, P4, 0x24"
+    monkeypatch.setattr(gpu, "_is_wsl", lambda: True)
+    monkeypatch.setattr(gpu, "_smi_query", lambda *args: row)
+    monkeypatch.setattr(gpu, "_windows_smi_query", lambda *args: "43, 0x1")
+    sample = gpu.sample_gpu()
+    assert sample["telemetry_source"] == "wsl_nvidia_smi"
+    assert sample["thermal_throttle_source"] == "windows_host_nvidia_smi"
+    assert sample["clock_event_reasons"] == "0x24"
+    assert sample["host_clock_event_reasons"] == "0x1"
+    assert sample["thermal_throttle"] is False
+    assert sample["software_thermal_slowdown"] is False
+    assert sample["hardware_thermal_slowdown"] is False
+
+
+def test_wsl_gpu_sample_fails_closed_when_host_query_is_unavailable(monkeypatch):
+    """Preserve unknown thermal status when the Windows host query fails."""
+    monkeypatch.setattr(gpu, "_is_wsl", lambda: True)
+    monkeypatch.setattr(gpu, "_smi_query", lambda *args:
+                        "0, 8188, 0, 43, 18.65, 592.82, Example GPU, 2250, 2250, 6000, P4, 0x24")
+    monkeypatch.setattr(gpu, "_windows_smi_query", lambda *args: None)
+    sample = gpu.sample_gpu()
+    assert sample["telemetry_source"] == "wsl_nvidia_smi"
+    assert sample["temp_c"] == 43
+    assert sample["thermal_throttle"] is None
 
 
 def test_host_memory_snapshot_converts_available_values(monkeypatch):

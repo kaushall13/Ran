@@ -26,7 +26,7 @@ from inference.config import ROOT, load_service_config
 from runtimes.settings import build_launch_spec
 from runtimes.vllm.readback import read_vllm_scheduler_settings
 from telemetry.environment import capture_power_state, hash_config
-from telemetry.gpu import sample_during_run, sample_gpu
+from telemetry.gpu import sample_during_run, sample_gpu, thermal_throttle_permitted
 
 PHASE2 = ROOT / "Ideas" / "phase2"
 ARTIFACT_ROOT = PHASE2 / "artifacts"
@@ -34,6 +34,7 @@ POLL_INTERVAL_S = 1.0
 SAMPLE_INTERVAL_S = 0.5
 MAX_STARTUP_S = 900.0
 MAX_TEMPERATURE_C = 80.0
+MAX_SCOPED_TEMPERATURE_C = 85.0
 MAX_GPU_MEMORY_FRACTION = 0.92
 CACHE_NAMES = {
     "VLLM_CACHE_ROOT": "vllm",
@@ -58,19 +59,21 @@ def _write_json(path: Path, value: dict) -> None:
     temporary.replace(path)
 
 
-def _host_conditions() -> dict:
+def _host_conditions(*, max_temperature_c: float = MAX_TEMPERATURE_C,
+                     allow_software_thermal_slowdown: bool = False) -> dict:
     power, gpu = capture_power_state(), sample_gpu()
     if power.get("line_status") != "online":
         raise RuntimeError("external power must be online before the startup probe")
     if (gpu.get("temp_c") is None or gpu.get("used_mib") is None
             or gpu.get("total_mib") is None or gpu.get("total_mib") <= 0):
         raise RuntimeError("GPU temperature and memory observations are required")
-    if gpu["temp_c"] >= MAX_TEMPERATURE_C:
+    if gpu["temp_c"] >= max_temperature_c:
         raise RuntimeError("GPU temperature exceeds the startup limit")
     if gpu["used_mib"] / gpu["total_mib"] >= MAX_GPU_MEMORY_FRACTION:
         raise RuntimeError("GPU memory use exceeds the startup limit")
-    if gpu.get("thermal_throttle") is True:
-        raise RuntimeError("GPU reports an active thermal throttle")
+    if not thermal_throttle_permitted(
+            gpu, allow_software=allow_software_thermal_slowdown):
+        raise RuntimeError("GPU thermal-throttle status is unknown or active")
     return {"power": power, "gpu": gpu}
 
 
@@ -113,7 +116,9 @@ async def _result_or_sample_failure(task: asyncio.Task, sampler: asyncio.Task):
 
 async def measure_startup(
     service_config: str | Path, output_dir: str | Path, cache_root: str | Path,
-    timeout_s: float = MAX_STARTUP_S,
+    timeout_s: float = MAX_STARTUP_S, *,
+    max_temperature_c: float = MAX_TEMPERATURE_C,
+    allow_software_thermal_slowdown: bool = False,
 ) -> dict:
     """Measure readiness, sample startup, and check one generation request.
 
@@ -121,6 +126,10 @@ async def measure_startup(
     """
     if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or not 0 < timeout_s <= MAX_STARTUP_S:
         raise ValueError("timeout must be finite and no greater than 900 seconds")
+    if (type(max_temperature_c) not in (int, float) or not math.isfinite(max_temperature_c)
+            or not 0 < max_temperature_c <= MAX_SCOPED_TEMPERATURE_C
+            or type(allow_software_thermal_slowdown) is not bool):
+        raise ValueError("startup thermal controls are invalid")
     selected_service = _resolve(service_config)
     output = _resolve(output_dir)
     caches = _resolve(cache_root)
@@ -142,7 +151,8 @@ async def measure_startup(
         "readiness_poll_interval_s": POLL_INTERVAL_S,
         "readiness_timing_uncertainty_s": POLL_INTERVAL_S,
         "gpu_sample_interval_s": SAMPLE_INTERVAL_S,
-        "timeout_s": timeout_s, "max_temperature_c": MAX_TEMPERATURE_C,
+        "timeout_s": timeout_s, "max_temperature_c": max_temperature_c,
+        "allow_software_thermal_slowdown": allow_software_thermal_slowdown,
         "logs_dir": str(output / "process-logs"),
         "launch_monotonic_s": None, "ready_monotonic_s": None,
         "launch_to_gateway_ready_s": None, "ready_identity": None,
@@ -164,12 +174,13 @@ async def measure_startup(
         if (sample.get("temp_c") is None or sample.get("used_mib") is None
                 or sample.get("total_mib") is None or sample.get("total_mib") <= 0):
             raise RuntimeError("GPU temperature or memory observation became unavailable")
-        if sample["temp_c"] >= MAX_TEMPERATURE_C:
+        if sample["temp_c"] >= max_temperature_c:
             raise RuntimeError("GPU temperature exceeded the startup limit")
         if sample["used_mib"] / sample["total_mib"] >= MAX_GPU_MEMORY_FRACTION:
             raise RuntimeError("GPU memory use exceeded the startup limit")
-        if sample.get("thermal_throttle") is True:
-            raise RuntimeError("GPU reported an active thermal throttle")
+        if not thermal_throttle_permitted(
+                sample, allow_software=allow_software_thermal_slowdown):
+            raise RuntimeError("GPU thermal-throttle status became unknown or active")
 
     try:
         config_text = selected_service.read_text(encoding="utf-8")
@@ -197,7 +208,9 @@ async def measure_startup(
                    if value.strip().casefold() in {"1", "true", "yes"}]
         if enabled:
             raise RuntimeError("compiler is disabled by environment control: " + ", ".join(enabled))
-        evidence["host_before"] = _host_conditions()
+        evidence["host_before"] = _host_conditions(
+            max_temperature_c=max_temperature_c,
+            allow_software_thermal_slowdown=allow_software_thermal_slowdown)
         stress = load_stress_config("configs/stress_benchmark.yaml")
         stress.update(service_config=str(snapshot), output_dir=str(output))
         stress = load_stress_config(stress)
@@ -222,7 +235,9 @@ async def measure_startup(
             evidence["running_scheduler_settings"] = running
         smoke_task = asyncio.create_task(_smoke_request(service))
         evidence["smoke"] = await _result_or_sample_failure(smoke_task, sampler)
-        evidence["host_after"] = _host_conditions()
+        evidence["host_after"] = _host_conditions(
+            max_temperature_c=max_temperature_c,
+            allow_software_thermal_slowdown=allow_software_thermal_slowdown)
         if evidence["host_after"]["power"].get("line_status") != "online":
             raise RuntimeError("external power changed during the startup probe")
         evidence["status"] = "completed"
@@ -285,10 +300,15 @@ def main(argv: list[str] | None = None) -> int:
     startup.add_argument("--output-dir", required=True)
     startup.add_argument("--cache-root", required=True)
     startup.add_argument("--timeout-s", type=float, default=MAX_STARTUP_S)
+    startup.add_argument("--max-temperature-c", type=float, default=MAX_TEMPERATURE_C)
+    startup.add_argument("--allow-software-thermal-slowdown", action="store_true")
     args = parser.parse_args(argv)
     try:
         result = asyncio.run(measure_startup(args.service_config, args.output_dir,
-                                             args.cache_root, args.timeout_s))
+                                             args.cache_root, args.timeout_s,
+                                             max_temperature_c=args.max_temperature_c,
+                                             allow_software_thermal_slowdown=(
+                                                 args.allow_software_thermal_slowdown)))
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0 if result["status"] == "completed" else 1
     except (OSError, ValueError, RuntimeError, httpx.HTTPError) as error:

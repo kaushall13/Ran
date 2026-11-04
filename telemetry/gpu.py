@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import csv
 import math
+import os
 from pathlib import Path
+import platform
 from collections.abc import Callable
 import shutil
 import subprocess
@@ -24,6 +26,7 @@ _NUMERIC_KEYS = {"used_mib", "total_mib", "utilization_pct", "temp_c", "power_w"
 _GPU_FIELDS = ("memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,"
                "driver_version,name,clocks.current.graphics,clocks.current.sm,"
                "clocks.current.memory,pstate,clocks_event_reasons.active")
+_WINDOWS_THERMAL_FIELDS = "temperature.gpu,clocks_event_reasons.active"
 
 
 def _smi_query(fields: str, device_index: int = 0) -> str | None:
@@ -35,6 +38,36 @@ def _smi_query(fields: str, device_index: int = 0) -> str | None:
         raise ValueError("device_index must be a nonnegative integer")
     executable = shutil.which("nvidia-smi")
     fallback = Path("/usr/lib/wsl/lib/nvidia-smi")
+    if executable is None and fallback.is_file():
+        executable = str(fallback)
+    if executable is None:
+        return None
+    try:
+        result = subprocess.run(
+            [executable, f"--id={device_index}", f"--query-gpu={fields}",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3.0, check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip().splitlines()[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _is_wsl() -> bool:
+    """Return whether this process runs in Windows Subsystem for Linux (WSL)."""
+    release = platform.release().casefold()
+    return bool(os.environ.get("WSL_INTEROP") or os.environ.get("WSL_DISTRO_NAME")
+                or "microsoft" in release)
+
+
+def _windows_smi_query(fields: str, device_index: int = 0) -> str | None:
+    """Read one GPU query through the Windows host driver from WSL."""
+    if type(device_index) is not int or device_index < 0:
+        raise ValueError("device_index must be a nonnegative integer")
+    executable = shutil.which("nvidia-smi.exe")
+    fallback = Path("/mnt/c/Windows/System32/nvidia-smi.exe")
     if executable is None and fallback.is_file():
         executable = str(fallback)
     if executable is None:
@@ -83,28 +116,75 @@ def _thermal_throttle(reasons: str | None) -> bool | None:
     return bool(mask & thermal_mask)
 
 
+def _clock_event_bit(reasons: str | None, bit: int) -> bool | None:
+    if not isinstance(reasons, str) or not reasons.strip():
+        return None
+    try:
+        return bool(int(reasons.strip(), 0) & bit)
+    except ValueError:
+        lowered = reasons.casefold()
+        names = {0x20: ("sw thermal", "software thermal"),
+                 0x40: ("hw thermal", "hardware thermal"),
+                 0x4: ("sw power cap", "software power cap")}
+        if any(name in lowered for name in names.get(bit, ())):
+            return True
+        if "not active" in lowered or "inactive" in lowered or lowered in {"none", "0"}:
+            return False
+        return None
+
+
+def thermal_throttle_permitted(sample: dict, *, allow_software: bool = False) -> bool:
+    """Accept a clear thermal state, or a known software slowdown when scoped."""
+    aggregate = sample.get("thermal_throttle") if isinstance(sample, dict) else None
+    if aggregate is False:
+        return (sample.get("software_thermal_slowdown") is not True
+                and sample.get("hardware_thermal_slowdown") is not True)
+    return (allow_software is True and aggregate is True
+            and sample.get("software_thermal_slowdown") is True
+            and sample.get("hardware_thermal_slowdown") is False)
+
+
 def sample_gpu(device_index: int = 0) -> dict:
     """Return one timestamped sample. Preserve unavailable fields as None.
 
     Flow: Set sample time → Query supported fields → Parse numeric and text values → Return sample
     """
+    host_source = _is_wsl()
     sample = {"time_monotonic_s": time.monotonic(), "device_index": device_index,
-              **dict.fromkeys((*_BASE_KEYS, *_EXTRA_KEYS, "thermal_throttle"))}
+              "telemetry_source": "wsl_nvidia_smi" if host_source else "nvidia_smi",
+              "thermal_throttle_source": "windows_host_nvidia_smi" if host_source else "nvidia_smi",
+              "host_temp_c": None, "host_clock_event_reasons": None,
+              **dict.fromkeys((*_BASE_KEYS, *_EXTRA_KEYS, "thermal_throttle",
+                               "software_thermal_slowdown", "hardware_thermal_slowdown",
+                               "software_power_cap"))}
     line = _smi_query(_GPU_FIELDS, device_index)
-    if line is None:
-        return sample
-    values = next(csv.reader([line]))
-    keys = (*_BASE_KEYS, *_EXTRA_KEYS)
-    if len(values) not in (len(_BASE_KEYS), len(keys)):
-        return sample
-    for key, value in zip(keys, values):
-        text = value.strip()
-        if key in _NUMERIC_KEYS:
-            sample[key] = _number(text)
-        elif text not in ("", "N/A", "[N/A]"):
-            sample[key] = text
-    reasons = sample["clock_event_reasons"]
-    sample["thermal_throttle"] = _thermal_throttle(reasons)
+    if line is not None:
+        values = next(csv.reader([line]))
+        keys = (*_BASE_KEYS, *_EXTRA_KEYS)
+        if len(values) in (len(_BASE_KEYS), len(keys)):
+            for key, value in zip(keys, values):
+                text = value.strip()
+                if key in _NUMERIC_KEYS:
+                    sample[key] = _number(text)
+                elif text not in ("", "N/A", "[N/A]"):
+                    sample[key] = text
+    if host_source:
+        host_line = _windows_smi_query(_WINDOWS_THERMAL_FIELDS, device_index)
+        if host_line is not None:
+            host_values = next(csv.reader([host_line]))
+            if len(host_values) == 2:
+                sample["host_temp_c"] = _number(host_values[0])
+                event_reasons = host_values[1].strip()
+                if event_reasons not in ("", "N/A", "[N/A]"):
+                    sample["host_clock_event_reasons"] = event_reasons
+        sample["thermal_throttle"] = _thermal_throttle(sample["host_clock_event_reasons"])
+        event_reasons = sample["host_clock_event_reasons"]
+    else:
+        sample["thermal_throttle"] = _thermal_throttle(sample["clock_event_reasons"])
+        event_reasons = sample["clock_event_reasons"]
+    sample["software_thermal_slowdown"] = _clock_event_bit(event_reasons, 0x20)
+    sample["hardware_thermal_slowdown"] = _clock_event_bit(event_reasons, 0x40)
+    sample["software_power_cap"] = _clock_event_bit(event_reasons, 0x4)
     return sample
 
 

@@ -22,7 +22,7 @@ def _install_startup_fakes(monkeypatch, root: Path):
     monkeypatch.setattr(compiled_execution, "ARTIFACT_ROOT", root)
     monkeypatch.setattr(compiled_execution, "build_launch_spec", lambda runtime, cfg, interpreter: {
         "runtime": runtime, "engine_version": "0.30.0", "command": [str(interpreter), "engine"]})
-    monkeypatch.setattr(compiled_execution, "_host_conditions", lambda: {
+    monkeypatch.setattr(compiled_execution, "_host_conditions", lambda **_kwargs: {
         "power": {"line_status": "online"}, "gpu": _gpu_sample()})
     processes = {"engine": SimpleNamespace(pid=1234, returncode=None),
                  "gateway": SimpleNamespace(pid=1235, returncode=None)}
@@ -81,6 +81,8 @@ def test_startup_probe_records_clock_boundaries_smoke_and_cleanup(tmp_path, monk
     assert evidence["smoke"]["text"] == "Hello."
     assert evidence["gpu_sample_count"] == 1
     assert evidence["cleanup"]["status"] == "completed"
+    assert evidence["max_temperature_c"] == 80.0
+    assert evidence["allow_software_thermal_slowdown"] is False
     assert all(value["returncode"] == 0 for value in evidence["cleanup"]["owned_processes"].values())
     samples = [json.loads(line) for line in (output / "gpu-samples.jsonl").read_text().splitlines()]
     assert len(samples) == 1 and samples[0]["temp_c"] == 43.0
@@ -94,7 +96,7 @@ def test_startup_failure_saves_reason_and_stops_without_unowned_processes(tmp_pa
     processes = _install_startup_fakes(monkeypatch, tmp_path / "artifacts")
     for name in compiled_execution.COMPILE_DISABLE_CONTROLS:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(compiled_execution, "_host_conditions", lambda: (_ for _ in ()).throw(
+    monkeypatch.setattr(compiled_execution, "_host_conditions", lambda **_kwargs: (_ for _ in ()).throw(
         RuntimeError("power is offline")))
     output = tmp_path / "artifacts" / "evidence" / "startup-fail"
     result = asyncio.run(compiled_execution.measure_startup(
@@ -104,6 +106,66 @@ def test_startup_failure_saves_reason_and_stops_without_unowned_processes(tmp_pa
     assert "power is offline" in evidence["failure"]
     assert evidence["cleanup"]["owned_processes"] == {}
     assert all(process.returncode is None for process in processes.values())
+
+
+def test_startup_preflight_fails_closed_on_unknown_thermal_state(monkeypatch):
+    """Reject missing thermal status before an owned engine can start."""
+    monkeypatch.setattr(compiled_execution, "capture_power_state", lambda: {
+        "line_status": "online"})
+    monkeypatch.setattr(compiled_execution, "sample_gpu", lambda: {
+        "used_mib": 0.0, "total_mib": 8188.0, "temp_c": 43.0,
+        "thermal_throttle": None})
+    with pytest.raises(RuntimeError, match="unknown or active"):
+        compiled_execution._host_conditions()
+
+
+def test_startup_scope_allows_software_slowdown_but_rejects_hardware(monkeypatch):
+    monkeypatch.setattr(compiled_execution, "capture_power_state", lambda: {
+        "line_status": "online"})
+    monkeypatch.setattr(compiled_execution, "sample_gpu", lambda: {
+        "used_mib": 0.0, "total_mib": 8188.0, "temp_c": 43.0,
+        "thermal_throttle": True, "software_thermal_slowdown": True,
+        "hardware_thermal_slowdown": False})
+    result = compiled_execution._host_conditions(
+        max_temperature_c=85.0, allow_software_thermal_slowdown=True)
+    assert result["gpu"]["software_thermal_slowdown"] is True
+
+    monkeypatch.setattr(compiled_execution, "sample_gpu", lambda: {
+        "used_mib": 0.0, "total_mib": 8188.0, "temp_c": 43.0,
+        "thermal_throttle": True, "software_thermal_slowdown": True,
+        "hardware_thermal_slowdown": True})
+    with pytest.raises(RuntimeError, match="unknown or active"):
+        compiled_execution._host_conditions(
+            max_temperature_c=85.0, allow_software_thermal_slowdown=True)
+
+
+def test_startup_applies_scope_to_both_host_checks(tmp_path, monkeypatch):
+    _install_startup_fakes(monkeypatch, tmp_path / "artifacts")
+    for name in compiled_execution.COMPILE_DISABLE_CONTROLS:
+        monkeypatch.delenv(name, raising=False)
+    calls = []
+    software_sample = {
+        **_gpu_sample(), "thermal_throttle": True,
+        "software_thermal_slowdown": True, "hardware_thermal_slowdown": False,
+    }
+
+    def host_conditions(**kwargs):
+        calls.append(kwargs)
+        return {"power": {"line_status": "online"}, "gpu": software_sample}
+
+    monkeypatch.setattr(compiled_execution, "_host_conditions", host_conditions)
+    output = tmp_path / "artifacts" / "evidence" / "scoped-startup"
+    result = asyncio.run(compiled_execution.measure_startup(
+        "configs/service.yaml", output, tmp_path / "artifacts" / "cache" / "scoped-startup",
+        timeout_s=30, max_temperature_c=85.0,
+        allow_software_thermal_slowdown=True))
+    evidence = json.loads((output / "startup.json").read_text())
+
+    assert result["status"] == "completed"
+    assert len(calls) == 2
+    assert all(call == {"max_temperature_c": 85.0,
+                        "allow_software_thermal_slowdown": True} for call in calls)
+    assert evidence["host_after"]["gpu"]["software_thermal_slowdown"] is True
 
 
 def test_startup_records_effective_prefill_settings(tmp_path, monkeypatch):

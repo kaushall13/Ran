@@ -1,62 +1,71 @@
 # Idea 7. Chunked-prefill budget tuning
 
-Status: Code implemented. Live measurement blocked by the GPU safety gate.
-Implementation date: 2026-11-04.
+Status: Four-budget screening and one A/A control completed. One of three confirmation pairs completed. Remaining live work is blocked by unavailable host telemetry.
+Study: [Idea 7 artifacts](../phase2/artifacts/idea-7-prefill-20261104/study.json).
+Confirmation campaign: [saved manifest](../phase2/artifacts/controlled-comparison-56c8574f38a742aaadc3605f57218067/manifest.json).
 
-GPU means graphics processing unit. p50 and p90 are the 50th and 90th percentiles.
+GPU means graphics processing unit. The p50 and p90 values are the 50th and 90th percentiles. An A/A control compares identical settings under two labels.
 
-## Result
+## Method
 
-The implementation adds checked vLLM chunked-prefill settings, live command-line readback, a mixed-arrival collector, and version 3 controlled comparisons.
+The study changed only the engine's maximum tokens per iteration. It kept eight sequences, a 4,096-token context, and a 32,768-token reservation budget.
+It used a fixed 10-request-per-second arrival cadence for screening.
+Each budget used a fresh engine. All five workload waves completed, and each run passed the overlap check.
 
-The pinned vLLM resolver confirmed the requested scheduler settings for all four budgets. Startup probes did not launch an engine. They stopped before launch because GPU telemetry reported an active thermal-throttle indicator.
+The study used an 85°C temperature ceiling. It required online power, known GPU temperature and memory readings, and inactive hardware thermal slowdown.
+The scoped protocol recorded software thermal slowdown and software power-cap events without treating them as hardware thermal slowdown.
 
-No prompt or decode workload ran. No performance result was collected. Unavailable values do not mean zero.
+## Screening results
 
-## Support checks
+| Iteration budget | Long-prompt first-output p50 | Decode chunk-gap p50 | Active-wave output rate | Suite-wall output rate | GPU temperature |
+|---:|---:|---:|---:|---:|---:|
+| 512 tokens | 673.33 ms | 59.67 ms | 359.68 tokens/s | 296.46 tokens/s | 53°C to 58°C |
+| 1,024 tokens | 401.09 ms | 53.40 ms | 388.43 tokens/s | 315.57 tokens/s | 49°C to 55°C |
+| 2,048 tokens | 344.03 ms | 101.48 ms | 386.42 tokens/s | 316.56 tokens/s | 51°C to 57°C |
+| 4,096 tokens | 299.16 ms | 167.90 ms | 383.42 tokens/s | 315.63 tokens/s | 54°C to 59°C |
 
-The study used the fixed Idea 6 controls: eight sequences, a 4,096-token context, and 32,768 reserved tokens. Each budget enabled chunked prefill.
+All screening aggregates recorded zero prefix-cache hit tokens and zero preemptions.
+They recorded zero hardware thermal slowdown samples.
+They recorded software thermal slowdown and software power-cap indicators in every GPU sample.
+Treat the software indicators as a limit on how strongly these observations generalize.
 
-| Point | Requested scheduler settings | Resolver | Startup probe |
-|---|---|---|---|
-| B512 | 8 sequences, 512 tokens, enabled | Resolved exactly | Stopped before launch: active thermal throttle |
-| B1024 | 8 sequences, 1,024 tokens, enabled | Resolved exactly | Stopped before launch: active thermal throttle |
-| B2048 | 8 sequences, 2,048 tokens, enabled | Resolved exactly | Stopped before launch: active thermal throttle |
-| B4096 | 8 sequences, 4,096 tokens, enabled | Resolved exactly | Stopped before launch: active thermal throttle |
+The 1,024-token setting matched the other larger budgets' throughput in screening. It also produced a lower decode-gap p50 than 2,048 or 4,096 tokens.
+Its long-prompt first-output p50 was 57 ms slower than the 2,048-token reference.
+This makes 1,024 tokens the provisional confirmation candidate.
 
-The host sample recorded online power and an NVIDIA GeForce RTX 4060 Laptop GPU. It recorded 45°C, 0 of 8,188 MiB used, and an active thermal-throttle indicator. The plan requires an inactive throttle indicator even below its temperature limit.
+## Controls and confirmation
 
-Each probe saved its requested configuration, startup failure, and cleanup record. No owned process started. GPU sampling did not start because the preflight gate failed.
+The one-pair B2048 A/A control passed validation.
+Its two runs differed by 2.94% in active-wave throughput and 6.71% in decode-gap p50.
+One pair gives only a limited view of normal variation.
 
-See the [study index](../phase2/artifacts/idea-7-prefill-20261104/study.json) and the per-point scheduler and startup evidence under [the Idea 7 artifacts](../phase2/artifacts/idea-7-prefill-20261104/).
+| Confirmation pair 1 metric | B2048 reference | B1024 candidate | Change |
+|---|---:|---:|---:|
+| Active-wave output rate | 391.05 tokens/s | 372.97 tokens/s | -4.62% |
+| Long-prompt first-output p50 | 344.53 ms | 412.84 ms | +19.83% |
+| Decode chunk-gap p50 | 98.94 ms | 58.87 ms | -40.50% |
+| Prefix-cache hit tokens | 0 | 0 | — |
+| Preemptions | 0 | 0 | — |
 
-## Measurements
+The first confirmation pair shows the expected latency tradeoff. It does not establish a winner.
+Pairs 2 and 3 remain prepared in the campaign manifest.
+The historical regression suite has not run at a retained budget.
 
-| Planned observation | Result |
-|---|---|
-| Native prompt counts and context fit | Not collected |
-| Decode and long-prompt overlap | Not collected |
-| Long-prompt first-output p50 and p90 | Not collected |
-| Decode maximum chunk-gap p50 and p90 | Not collected |
-| Decode completion latency | Not collected |
-| Active-wave and suite-wall output throughput | Not collected |
-| Prefix-cache and preemption deltas | Not collected |
-| Admission samples and measured GPU samples | Not collected |
-| B2048 A/A, budget screening, and confirmation pairs | Not run |
-| Historical regression suite at a retained budget | Not run |
+## Current blocker
 
-Screening did not run. No alternative was selected, so no comparison recipe was created. The current artifacts do not establish that any budget is unsupported or faster.
+At 10:28 UTC on 2026-11-04, the collector could not verify power or GPU state.
+The 10:35 UTC recheck returned the same unavailable readings.
+Windows interop failed with a socket error.
+WSL NVML reported that GPU access was blocked by the operating system.
+The collector did not start an engine after this preflight.
+See the saved [preflight record](../phase2/artifacts/idea-7-prefill-20261104/support/thermal-scope-20261104/current-preflight-20261104-1028/preflight.json).
 
-## Verification
+## Next steps
 
-The focused implementation command passed 90 tests:
+1. Restore readable Windows power and GPU telemetry.
+2. Complete confirmation pairs 2 and 3 in the saved order.
+3. Run the historical regression at the retained budget.
+4. Rebuild the campaign comparison and update the final result.
 
-    .venv/bin/python -m pytest -p no:cacheprovider tests/test_config.py tests/test_vllm_readback.py tests/test_compiled_execution.py tests/test_prefill_suite.py tests/test_controlled_comparison.py tests/test_capacity_suite.py -q
-
-The separate load-generator tests passed 14 tests.
-
-The historical async suite check did not finish. The targeted successful-suite test remained in its event loop, so I interrupted it. The stress-suite check also stopped producing progress, so I interrupted it. Neither interrupted check counts as a pass.
-
-## Follow-up
-
-Rerun the four startup probes after GPU telemetry reports no active throttle. Then calibrate overlap, collect the B2048 A/A control, screen supported budgets, and complete paired confirmation. Keep the current safety limits and fixed settings.
+Do not call the current result a final budget selection.
+Do not treat unavailable telemetry as zero.
