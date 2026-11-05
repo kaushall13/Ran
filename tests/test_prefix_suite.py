@@ -1,6 +1,7 @@
 """Check native prefix workload and counter evidence."""
 
 import json
+import re
 
 import pytest
 
@@ -10,6 +11,8 @@ from benchmark.prefix_suite import (
     _check_owned_cleanup,
     _checked_hardware_conditions,
     _check_workload_vectors,
+    _fit_prompt,
+    _lcp,
     _parse_metrics,
     _parse_support_log,
     check_prefix_delta,
@@ -101,12 +104,33 @@ def _resolved():
     }
 
 
-def test_load_prefix_study_keeps_idea7_gate_pending():
+def test_load_prefix_study_records_idea7_scope_decision():
     study = load_prefix_study("Ideas/phase2/configs/idea-8-prefix-study.yaml")
 
-    assert study["prior_gate_status"] == "pending"
+    assert study["prior_gate_status"] == "scope_decision"
+    assert "user explicitly authorized Idea 8" in study["prior_gate_evidence"]
     assert study["controls"] == FIXED_CONTROLS
     assert study["_source_hashes"]["source_suite"]
+
+
+def test_prompt_suffix_starts_diverging_at_the_shared_prefix_boundary():
+    class WordTokenizer:
+        def __init__(self):
+            self.ids = {}
+
+        def encode(self, text, add_special_tokens=True):
+            pieces = re.findall(r"\n| [A-Za-z]+|[A-Za-z]+|.", text)
+            if add_special_tokens:
+                pieces.insert(0, "<BOS>")
+            return [self.ids.setdefault(piece, len(self.ids)) for piece in pieces]
+
+    tokenizer = WordTokenizer()
+    prefix_tokens = tokenizer.encode("Record x", add_special_tokens=True)
+    _, primer = _fit_prompt(tokenizer, "Record x", "Primer note", 8)
+    _, probe = _fit_prompt(tokenizer, "Record x", "Probe note", 8)
+
+    assert len(primer) == len(probe) == 8
+    assert _lcp(primer, probe) == len(prefix_tokens)
 
 
 def test_load_prefix_study_rejects_unapproved_control_changes():

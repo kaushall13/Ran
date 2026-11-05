@@ -435,12 +435,24 @@ def _pad_body(tokenizer, marker: str, body: str, target: int) -> str:
 
 
 def _fit_prompt(tokenizer, prefix: str, suffix: str, target: int) -> tuple[str, list[int]]:
-    for adjustment in range(64):
-        prompt = prefix.rstrip() + "\n" + suffix + (" x" * adjustment) + "."
+    base = prefix.rstrip() + " " + suffix
+    lo, hi = 0, max(0, target - len(_encode(tokenizer, base)) + 8)
+    while lo <= hi:
+        adjustment = (lo + hi) // 2
+        prompt = base + (" x" * adjustment) + "."
         tokens = _encode(tokenizer, prompt)
         if len(tokens) == target:
             return prompt, tokens
-    raise ValueError("local tokenizer could not fit the prompt within 64 suffix adjustments")
+        if len(tokens) < target:
+            lo = adjustment + 1
+        else:
+            hi = adjustment - 1
+    for adjustment in range(max(0, hi - 8), min(target, lo + 8) + 1):
+        prompt = base + (" x" * adjustment) + "."
+        tokens = _encode(tokenizer, prompt)
+        if len(tokens) == target:
+            return prompt, tokens
+    raise ValueError("local tokenizer could not fit the prompt to the exact target")
 
 
 def prepare_prefix_workload(config: dict, support: dict, tokenizer) -> dict:
