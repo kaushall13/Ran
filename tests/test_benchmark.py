@@ -12,7 +12,10 @@ import json
 import httpx
 import pytest
 
-from benchmark.runner import BenchmarkClient, engine_metrics, load_experiment_config, run_experiment
+from benchmark.runner import (
+    BenchmarkClient, _join_service_records, engine_metrics, load_experiment_config,
+    read_engine_metrics_text, run_experiment,
+)
 from tests.test_api import settings
 
 
@@ -59,7 +62,8 @@ def test_complete_stream_run_and_unique_artifacts(tmp_path, monkeypatch):
 
         Flow: Sampler starts → Supply known sample → Wait for stop → Return sample list
         """
-        sample = {"time_monotonic_s": 1.0, "used_mib": None, "total_mib": None, "temp_c": None}
+        sample = {"time_monotonic_s": 1.0, "used_mib": None, "total_mib": None,
+                  "temp_c": None, "thermal_throttle": False}
         if on_sample:
             on_sample(sample)
         await stop.wait()
@@ -132,9 +136,42 @@ def test_gateway_join_keeps_server_delivery_fields(tmp_path, monkeypatch):
     assert row["outcome"] == "completed"
 
 
+def test_gateway_join_waits_for_matching_service_record(tmp_path):
+    """Wait for the gateway's terminal record without reading older rows.
+
+    Flow: Old service row saved → Matching row appended later → Join returns only the current identity
+    """
+    path = tmp_path / "service.jsonl"
+    path.write_text(json.dumps({"run_id": "older", "client_request_id": "other"}) + "\n")
+    offset = path.stat().st_size
+    expected = {"client-1"}
+
+    async def append_record():
+        await asyncio.sleep(0.04)
+        with path.open("ab") as target:
+            target.write(json.dumps({
+                "run_id": "current", "client_request_id": "client-1",
+                "response_completed": True,
+            }).encode() + b"\n")
+
+    async def run():
+        writer = asyncio.create_task(append_record())
+        result = await _join_service_records(path, offset, "current", expected)
+        await writer
+        return result
+
+    assert asyncio.run(run()) == {
+        "client-1": {
+            "run_id": "current", "client_request_id": "client-1",
+            "response_completed": True,
+        },
+    }
+
+
 @pytest.mark.parametrize("changes", [{"duration_s": True}, {"concurrency": 0},
     {"rate_rps": float("nan")}, {"sample_interval_s": 0.01}, {"base_url": "https://example.com"},
-    {"thresholds": {"max_error_fraction": 2}}, {"unknown": 1}])
+    {"thresholds": {"max_error_fraction": 2}}, {"allow_software_thermal_slowdown": 1},
+    {"unknown": 1}])
 def test_invalid_controls_fail_before_dispatch(tmp_path, changes):
     """Reject invalid benchmark settings before network work starts.
 
@@ -220,6 +257,48 @@ def test_engine_metrics_keep_labels_and_missing_values(tmp_path):
         finally:
             await client.close()
     assert asyncio.run(run()) == [{"name":"vllm:num_requests_running","labels":'{model_name="test"}',"value":2.0}]
+
+
+def test_engine_metric_text_reader_rejects_compression_and_oversize(tmp_path, monkeypatch):
+    """Reject encoded and oversized metrics before parsing their body."""
+    async def check(response):
+        async def respond(request):
+            return response
+        client = BenchmarkClient(load_experiment_config(controls(tmp_path)), "b" * 32,
+                                 httpx.MockTransport(respond))
+        try:
+            return await read_engine_metrics_text(client)
+        finally:
+            await client.close()
+
+    assert asyncio.run(check(httpx.Response(
+        200, stream=httpx.ByteStream(b"metrics"),
+        headers={"Content-Encoding": "gzip"}))) is None
+    monkeypatch.setattr("benchmark.runner.MAX_ENGINE_METRICS_BYTES", 8)
+    assert asyncio.run(check(httpx.Response(200, content=b"0123456789"))) is None
+
+
+def test_engine_metric_text_reader_uses_total_deadline(tmp_path, monkeypatch):
+    """Stop a streamed metrics read when its total deadline expires."""
+    monkeypatch.setattr("benchmark.runner.ENGINE_METRICS_TIMEOUT_S", 0.01)
+
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(0.05)
+            yield b"vllm:num_requests_running 0\n"
+
+    async def respond(request):
+        return httpx.Response(200, stream=SlowStream())
+
+    async def check():
+        client = BenchmarkClient(load_experiment_config(controls(tmp_path)), "c" * 32,
+                                 httpx.MockTransport(respond))
+        try:
+            return await read_engine_metrics_text(client)
+        finally:
+            await client.close()
+
+    assert asyncio.run(check()) is None
 
 
 @pytest.mark.parametrize("invalid", [False, True])

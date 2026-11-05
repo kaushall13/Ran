@@ -17,7 +17,8 @@ ENGINE_SETTING_KEYS = {
     "runtime", "logical_name", "model_path", "served_model_name", "dtype",
     "gpu_memory_utilization", "max_model_len", "tensor_parallel_size", "port",
     "max_num_seqs", "max_prompt_tokens", "enforce_eager", "attention_backend",
-    "max_num_batched_tokens", "enable_chunked_prefill",
+    "max_num_batched_tokens", "enable_chunked_prefill", "kv_cache_metrics",
+    "kv_cache_metrics_sample",
 }
 
 
@@ -42,12 +43,24 @@ def check_engine_settings(cfg: dict) -> None:
         "max_num_batched_tokens", "enable_chunked_prefill"
     }.intersection(cfg):
         raise ValueError("chunked-prefill settings are supported only by vLLM")
+    if cfg.get("runtime") == "sglang" and {
+        "kv_cache_metrics", "kv_cache_metrics_sample"
+    }.intersection(cfg):
+        raise ValueError("cache metrics are supported only by vLLM")
     if "max_num_batched_tokens" in cfg:
         budget = cfg["max_num_batched_tokens"]
         if type(budget) is not int or budget < cfg.get("max_num_seqs", 2):
             raise ValueError("max_num_batched_tokens must be an integer at least max_num_seqs")
     if "enable_chunked_prefill" in cfg and type(cfg["enable_chunked_prefill"]) is not bool:
         raise ValueError("enable_chunked_prefill must be a boolean")
+    if "kv_cache_metrics" in cfg and type(cfg["kv_cache_metrics"]) is not bool:
+        raise ValueError("kv_cache_metrics must be a boolean")
+    if "kv_cache_metrics_sample" in cfg:
+        sample = cfg["kv_cache_metrics_sample"]
+        if (cfg.get("kv_cache_metrics") is not True
+                or type(sample) not in (int, float) or not math.isfinite(sample)
+                or not 0 < sample <= 1):
+            raise ValueError("kv_cache_metrics_sample requires enabled metrics and must be in (0, 1]")
     max_prompt_tokens = cfg.get("max_prompt_tokens")
     if (max_prompt_tokens is not None
             and (type(max_prompt_tokens) is not int or not 1 <= max_prompt_tokens <= cfg.get("max_model_len", 4096))):
@@ -96,6 +109,7 @@ def build_launch_spec(runtime: str, cfg: dict, interpreter: str | Path | None = 
             "settings": {key: checked[key] for key in
                          ("logical_name", "served_model_name", "dtype", "max_model_len",
                           "max_num_seqs", "gpu_memory_utilization", "enforce_eager",
-                          "max_num_batched_tokens", "enable_chunked_prefill")
+                          "max_num_batched_tokens", "enable_chunked_prefill",
+                          "kv_cache_metrics", "kv_cache_metrics_sample")
                          if key in checked},
             "command": command}

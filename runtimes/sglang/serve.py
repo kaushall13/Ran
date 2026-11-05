@@ -66,6 +66,8 @@ def load_model(cfg: dict) -> Any:
     """
     if {"max_num_batched_tokens", "enable_chunked_prefill"}.intersection(cfg):
         raise ValueError("chunked-prefill settings are supported only by vLLM")
+    if {"kv_cache_metrics", "kv_cache_metrics_sample"}.intersection(cfg):
+        raise ValueError("cache metrics are supported only by vLLM")
     try:
         from sglang.srt.entrypoints.engine import Engine
     except ImportError as e:  # pragma: no cover - needs GPU runtime
@@ -155,6 +157,8 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
     from runtimes.settings import check_engine_settings
     if {"max_num_batched_tokens", "enable_chunked_prefill"}.intersection(cfg):
         raise ValueError("chunked-prefill settings are supported only by vLLM")
+    if {"kv_cache_metrics", "kv_cache_metrics_sample"}.intersection(cfg):
+        raise ValueError("cache metrics are supported only by vLLM")
     check_engine_settings(cfg)
     if cfg.get("runtime", "sglang") != "sglang":
         raise ValueError("engine runtime does not match SGLang launcher")

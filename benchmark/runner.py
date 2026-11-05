@@ -29,12 +29,16 @@ from inference.config import ROOT, load_service_config
 from inference.request import InferenceRequest
 from inference.streaming import StreamError, decode_events
 from telemetry.environment import capture_environment, capture_model_revision, hash_config, write_manifest
-from telemetry.gpu import sample_during_run
+from telemetry.gpu import sample_during_run, thermal_throttle_permitted
 from telemetry.memory import memory_snapshot
 from telemetry.metrics import RequestRecord, record
 from .loadgen import run_closed_loop, run_open_loop, run_sequential
 from .metrics import summarize, throughput
 from .workloads import build_cases
+
+MAX_ENGINE_METRICS_BYTES = 1024 * 1024
+ENGINE_METRICS_TIMEOUT_S = 2.0
+SERVICE_TELEMETRY_JOIN_TIMEOUT_S = 1.0
 
 
 def load_runtime_config(path: str | Path) -> dict:
@@ -59,7 +63,8 @@ def load_experiment_config(source: str | Path | dict) -> dict:
     cfg = dict(source) if isinstance(source, dict) else load_runtime_config(source)
     allowed = {"service_config", "endpoint", "base_url", "mode", "rate_rps", "concurrency",
                "max_outstanding", "arrival", "duration_s", "max_requests", "request_timeout_s",
-               "warmup_requests", "sample_interval_s", "seed", "output_dir", "workload", "thresholds"}
+               "warmup_requests", "sample_interval_s", "seed", "output_dir", "workload",
+               "thresholds", "allow_software_thermal_slowdown"}
     if set(cfg) - allowed:
         raise ValueError(f"unknown benchmark settings: {sorted(set(cfg) - allowed)}")
     defaults = {"service_config": "configs/service.yaml", "endpoint": "gateway", "mode": "closed_loop",
@@ -67,9 +72,12 @@ def load_experiment_config(source: str | Path | dict) -> dict:
                 "duration_s": 10.0, "max_requests": 20, "request_timeout_s": 30.0,
                 "warmup_requests": 2, "sample_interval_s": 0.5, "seed": 42,
                 "output_dir": "results/phase2", "workload": {"name": "simple", "count": 20, "max_tokens": 32},
+                "allow_software_thermal_slowdown": False,
                 "thresholds": {"max_error_fraction": 0.5, "min_error_samples": 10,
                                "max_gpu_memory_fraction": 0.95, "max_gpu_temperature_c": 85.0}}
     cfg = {**defaults, **cfg}
+    if type(cfg["allow_software_thermal_slowdown"]) is not bool:
+        raise ValueError("allow_software_thermal_slowdown must be a boolean")
     if cfg["endpoint"] not in ("gateway", "engine") or cfg["mode"] not in ("closed_loop", "open_loop"):
         raise ValueError("endpoint or arrival mode is invalid")
     if cfg["arrival"] not in ("constant", "poisson"):
@@ -282,6 +290,30 @@ class BenchmarkClient:
         return row
 
 
+async def read_engine_metrics_text(client: BenchmarkClient) -> str | None:
+    """Read one identity-encoded engine metrics body within fixed limits.
+
+    Flow: Engine metrics address selected → Stream bounded response → Return UTF-8 text or null
+    """
+    data = bytearray()
+    try:
+        async with asyncio.timeout(ENGINE_METRICS_TIMEOUT_S):
+            async with client.http.stream(
+                "GET", client.engine.root_url + "/metrics", timeout=ENGINE_METRICS_TIMEOUT_S,
+                headers={"Accept-Encoding": "identity"},
+            ) as response:
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    return None
+                async for chunk in response.aiter_bytes(chunk_size=16384):
+                    data.extend(chunk)
+                    if len(data) > MAX_ENGINE_METRICS_BYTES:
+                        return None
+        return data.decode("utf-8")
+    except (httpx.HTTPError, TimeoutError, UnicodeDecodeError):
+        return None
+
+
 async def engine_metrics(client: BenchmarkClient) -> list[dict] | None:
     """Read available engine counters without assigning them to individual requests.
 
@@ -289,10 +321,11 @@ async def engine_metrics(client: BenchmarkClient) -> list[dict] | None:
     If metrics are unavailable: Return null
     """
     try:
-        response = await client.http.get(client.engine.root_url + "/metrics", timeout=2.0)
-        response.raise_for_status()
+        text = await read_engine_metrics_text(client)
+        if text is None:
+            return None
         values = []
-        for line in response.text.splitlines():
+        for line in text.splitlines():
             match = re.fullmatch(r'(vllm:[a-zA-Z0-9_]+)(\{.*\})?\s+([^\s]+)(?:\s+[^\s]+)?', line)
             if match:
                 value = float(match.group(3))
@@ -329,6 +362,47 @@ def write_run(directory: Path, records: list, samples: list, manifest: dict, res
         json.dump(results, target, indent=2, allow_nan=False)
 
 
+async def _join_service_records(
+    path: Path, start_offset: int, run_id: str, client_request_ids: set[str],
+) -> dict[str, dict]:
+    """Read this run's appended gateway records, waiting briefly for stream cleanup.
+
+    Flow: New request identities supplied → Read appended JSONL rows → Wait for exact matches → Return available records
+    """
+    joined = {}
+    pending = b""
+    offset = start_offset
+    expected = set(client_request_ids)
+    deadline = time.monotonic() + SERVICE_TELEMETRY_JOIN_TIMEOUT_S
+    while True:
+        try:
+            with path.open("rb") as source:
+                size = source.seek(0, 2)
+                if size < offset:
+                    offset, pending = 0, b""
+                source.seek(offset)
+                data = source.read()
+                offset = source.tell()
+        except FileNotFoundError:
+            data = b""
+        if data:
+            lines = (pending + data).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                try:
+                    item = json.loads(line)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                client_id = item.get("client_request_id")
+                if item.get("run_id") == run_id and client_id in expected:
+                    joined[client_id] = item
+        if expected.issubset(joined) or time.monotonic() >= deadline:
+            return joined
+        await asyncio.sleep(0.02)
+
+
 async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
     """Measure bounded load and save client and service delivery measurements.
 
@@ -341,6 +415,11 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
     directory = output / identity
     directory.mkdir(parents=True, exist_ok=False)
     client = BenchmarkClient(cfg, identity, transport)
+    telemetry_path = client.service.telemetry_path
+    try:
+        telemetry_start = telemetry_path.stat().st_size if cfg["endpoint"] == "gateway" else 0
+    except FileNotFoundError:
+        telemetry_start = 0
     cases = build_cases(cfg["workload"], cfg["seed"])
     engine_python = ROOT / (".venv" if client.service.runtime == "vllm" else ".venv-sglang") / "bin/python"
     manifest = {"schema_version": 2, "run_id": identity,
@@ -385,8 +464,11 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
         if temperature is not None and temperature > limits["max_gpu_temperature_c"]:
             stop_reason = "gpu_temperature_threshold"
             load_stop.set()
-        if sample.get("thermal_throttle") is True:
-            stop_reason = "gpu_thermal_throttle"
+        if not thermal_throttle_permitted(
+                sample, allow_software=cfg["allow_software_thermal_slowdown"]):
+            stop_reason = ("gpu_thermal_status_unknown"
+                           if sample.get("thermal_throttle") is None
+                           else "gpu_thermal_throttle")
             load_stop.set()
 
     async def send(case, scheduled):
@@ -460,16 +542,11 @@ async def run_experiment(source: str | Path | dict, *, transport=None) -> Path:
                 failure = failure or error
                 stop_reason = "client_close_error"
                 manifest["notes"] = f"{type(error).__name__}: {error}"[:512]
-    if cfg["endpoint"] == "gateway" and client.service.telemetry_path.exists():
-        joined = {}
-        with client.service.telemetry_path.open() as source_records:
-            for line in source_records:
-                try:
-                    server_row = json.loads(line)
-                except ValueError:
-                    continue
-                if server_row.get("run_id") == identity:
-                    joined[server_row.get("client_request_id")] = server_row
+    if cfg["endpoint"] == "gateway":
+        joined = await _join_service_records(
+            telemetry_path, telemetry_start, identity,
+            {row.client_request_id for row in rows if row.client_request_id},
+        )
         for row in rows:
             server_row = joined.get(row.client_request_id)
             if server_row is not None:

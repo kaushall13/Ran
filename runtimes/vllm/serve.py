@@ -63,8 +63,11 @@ def load_model(cfg: dict) -> Any:
     assigned → Engine created
     If engine library is absent: Raise RuntimeError
     """
-    prefill_fields = ("max_num_batched_tokens", "enable_chunked_prefill")
-    if any(key in cfg for key in prefill_fields):
+    server_fields = ("max_num_batched_tokens", "enable_chunked_prefill",
+                     "kv_cache_metrics", "kv_cache_metrics_sample")
+    if any(key in cfg for key in server_fields):
+        if {"kv_cache_metrics", "kv_cache_metrics_sample"}.intersection(cfg):
+            raise ValueError("cache metric settings are supported only by the checked server launcher")
         from runtimes.settings import check_engine_settings
         checked = dict(cfg)
         checked.setdefault("runtime", "vllm")
@@ -164,6 +167,9 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
     if "enable_chunked_prefill" in cfg:
         command.append("--enable-chunked-prefill" if cfg["enable_chunked_prefill"]
                        else "--no-enable-chunked-prefill")
+    if cfg.get("kv_cache_metrics") is True:
+        command.extend(("--kv-cache-metrics", "--kv-cache-metrics-sample",
+                        str(cfg.get("kv_cache_metrics_sample", 0.01))))
     if cfg.get("enforce_eager", True):
         command.append("--enforce-eager")
     return command

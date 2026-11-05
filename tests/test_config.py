@@ -86,6 +86,50 @@ def test_vllm_prefill_flags_are_explicit_and_optional():
     assert "--enable-chunked-prefill" not in disabled
 
 
+def test_vllm_cache_metrics_flags_are_checked_and_optional():
+    """Map explicit cache-metrics settings and keep legacy launches unchanged."""
+    model = dict(load_service_config("configs/service.yaml").model)
+    legacy = build_server_command(model, "/engine/python")
+    assert "--kv-cache-metrics" not in legacy
+    assert "--kv-cache-metrics-sample" not in legacy
+
+    model.update(kv_cache_metrics=True, kv_cache_metrics_sample=1.0)
+    command = build_server_command(model, "/engine/python")
+    assert command.count("--kv-cache-metrics") == 1
+    assert command[command.index("--kv-cache-metrics-sample") + 1] == "1.0"
+    for value in (True, 0, -0.1, 1.1, float("inf"), float("nan"), "1"):
+        with pytest.raises(ValueError, match="kv_cache_metrics_sample"):
+            check_engine_settings(dict(model, kv_cache_metrics_sample=value))
+    with pytest.raises(ValueError, match="requires enabled metrics"):
+        check_engine_settings({key: value for key, value in model.items()
+                               if key != "kv_cache_metrics"})
+
+
+def test_cache_metrics_are_rejected_by_direct_loaders(monkeypatch):
+    """Reject server-only metrics in both standalone engine loaders."""
+    from runtimes.sglang.serve import load_model as load_sglang_model
+    from runtimes.vllm.serve import load_model as load_vllm_model
+
+    model = dict(load_service_config("configs/service.yaml").model)
+    model.update(kv_cache_metrics=True, kv_cache_metrics_sample=1.0)
+    for loader in (load_vllm_model, load_sglang_model):
+        with pytest.raises(ValueError, match="cache metric settings|cache metrics"):
+            loader(model)
+
+
+def test_cache_metrics_are_rejected_by_sglang_settings():
+    """Reject vLLM cache flags through all checked SGLang settings paths."""
+    from runtimes.sglang.serve import load_model as load_sglang_model
+
+    model = dict(load_service_config("configs/service.sglang.yaml").model)
+    model.update(kv_cache_metrics=True, kv_cache_metrics_sample=1.0)
+    for check in (build_sglang_server_command, load_sglang_model):
+        with pytest.raises(ValueError, match="only by vLLM"):
+            check(dict(model))
+    with pytest.raises(ValueError, match="only by vLLM"):
+        check_engine_settings(dict(model, runtime="sglang"))
+
+
 def test_standalone_vllm_forwards_only_explicit_prefill_fields(monkeypatch):
     """Forward explicit scheduler settings to standalone vLLM without changing defaults."""
     import sys
