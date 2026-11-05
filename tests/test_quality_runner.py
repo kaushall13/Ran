@@ -101,9 +101,11 @@ def test_run_quality_collects_serial_attempts_and_saves_all_artifacts(tmp_path, 
     fixture = _case(tmp_path / "cases.jsonl", count=2)
     transport, counts, generations = _transport(cfg)
     _patch_capture(monkeypatch, tmp_path, cfg)
+    output_root = tmp_path / "study" / "quality"
 
     run_dir = asyncio.run(runner.run_quality("ignored.yaml", fixture, "controlled",
-                                               transport=transport))
+                                               transport=transport,
+                                               output_root=output_root))
 
     outputs = [json.loads(line) for line in (run_dir / "outputs.jsonl").read_text().splitlines()]
     summary = json.loads((run_dir / "summary.json").read_text())
@@ -119,6 +121,7 @@ def test_run_quality_collects_serial_attempts_and_saves_all_artifacts(tmp_path, 
     assert all(row["outcome"] == "completed" and row["score"]["passed"] for row in outputs)
     assert summary["accepted"] is True
     assert manifest["run_status"] == "completed"
+    assert run_dir.parent == output_root
     assert {"cases.jsonl", "outputs.jsonl", "manifest.json", "summary.json", "report.md"} <= {
         path.name for path in run_dir.iterdir()}
     saved_outputs = (run_dir / "outputs.jsonl").read_bytes()

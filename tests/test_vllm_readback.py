@@ -2,7 +2,8 @@
 import pytest
 
 from runtimes.vllm.readback import (
-    read_vllm_cache_metrics_settings, read_vllm_scheduler_settings,
+    read_vllm_cache_metrics_settings, read_vllm_quantization_settings,
+    read_vllm_scheduler_settings,
 )
 
 
@@ -73,3 +74,41 @@ def test_read_vllm_cache_metrics_settings_rejects_invalid_arguments(arguments, t
     process_id = _process(tmp_path, arguments)
     with pytest.raises(ValueError):
         read_vllm_cache_metrics_settings(process_id, tmp_path)
+
+
+def test_read_vllm_quantization_settings_returns_exact_baseline_and_candidate(tmp_path):
+    """Read the exact checkpoint and treatment flags from owned process arguments."""
+    process_id = _process(tmp_path, ["python", "-m", "vllm", "--model=/weights/model",
+                                    "--dtype", "bfloat16"])
+    assert read_vllm_quantization_settings(process_id, tmp_path) == {
+        "model_path": "/weights/model", "dtype": "bfloat16", "quantization": None,
+    }
+    candidate_root = tmp_path / "candidate"
+    candidate_root.mkdir()
+    process_id = _process(candidate_root, ["python", "-m", "vllm", "--model", "/weights/packed",
+                                    "--dtype=bfloat16", "--quantization", "compressed-tensors"])
+    assert read_vllm_quantization_settings(process_id, candidate_root) == {
+        "model_path": "/weights/packed", "dtype": "bfloat16",
+        "quantization": "compressed-tensors",
+    }
+
+
+@pytest.mark.parametrize("arguments", [
+    ["python", "--dtype", "bfloat16"],
+    ["python", "--model", "/one", "--model", "/two", "--dtype", "bfloat16"],
+    ["python", "--model", "/one", "--dtype", "bfloat16", "--quantization"],
+    ["python", "--model", "/one", "--dtype", "bfloat16", "--quantization", "awq"],
+])
+def test_read_vllm_quantization_settings_rejects_incomplete_or_invalid_arguments(
+    arguments, tmp_path,
+):
+    process_id = _process(tmp_path, arguments)
+    with pytest.raises(ValueError):
+        read_vllm_quantization_settings(process_id, tmp_path)
+
+
+def test_read_vllm_quantization_settings_rejects_oversized_command_line(tmp_path):
+    process_id = _process(tmp_path, ["python", "--model", "/weights/" + "x" * 128,
+                                    "--dtype", "bfloat16"])
+    with pytest.raises(ValueError, match="size limit"):
+        read_vllm_quantization_settings(process_id, tmp_path, maximum_bytes=64)

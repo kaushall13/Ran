@@ -48,6 +48,34 @@ def test_engine_experiment_settings_use_strict_types():
         check_engine_settings(dict(model, ignored_experiment_flag=True))
 
 
+def test_weight_quantization_maps_to_vllm_and_is_rejected_by_sglang(monkeypatch):
+    """Map only the pinned compressed-tensors method to vLLM."""
+    from runtimes.sglang.serve import load_model as load_sglang_model
+    from runtimes.vllm.serve import load_model
+    import sys
+    from types import ModuleType
+
+    model = dict(load_service_config("configs/service.yaml").model)
+    assert "--quantization" not in build_server_command(model, "/engine/python")
+    for invalid in (True, "compressed_tensors", "awq", ""):
+        with pytest.raises(ValueError, match="quantization"):
+            check_engine_settings(dict(model, quantization=invalid))
+    candidate = dict(model, quantization="compressed-tensors")
+    command = build_server_command(candidate, "/engine/python")
+    assert command.count("--quantization") == 1
+    assert command[command.index("--quantization") + 1] == "compressed-tensors"
+
+    calls = []
+    module = ModuleType("vllm")
+    module.LLM = lambda **kwargs: calls.append(kwargs) or "engine"
+    monkeypatch.setitem(sys.modules, "vllm", module)
+    assert load_model(candidate) == "engine"
+    assert calls[-1]["quantization"] == "compressed-tensors"
+    for check in (check_engine_settings, build_sglang_server_command, load_sglang_model):
+        with pytest.raises(ValueError, match="only by vLLM"):
+            check(dict(candidate, runtime="sglang"))
+
+
 def test_prefill_settings_require_supported_types_and_sequence_capacity():
     """Check exact types, the sequence lower bound, and context-independent budgets."""
     model = dict(load_service_config("configs/service.yaml").model)
@@ -178,6 +206,19 @@ def test_launch_spec_records_explicit_prefill_settings(monkeypatch):
     spec = build_launch_spec("vllm", cfg, "/engine/python")
     assert spec["settings"]["max_num_batched_tokens"] == 1024
     assert spec["settings"]["enable_chunked_prefill"] is True
+
+
+def test_launch_spec_records_quantization_treatment(monkeypatch):
+    """Keep the resolved checkpoint and explicit quantization method in launch evidence."""
+    import runtimes.settings as settings
+
+    monkeypatch.setattr(settings.subprocess, "run", lambda *args, **kwargs:
+                       SimpleNamespace(stdout="0.30.0\n"))
+    cfg = dict(load_service_config("configs/service.yaml").model,
+               quantization="compressed-tensors")
+    spec = build_launch_spec("vllm", cfg, "/engine/python")
+    assert spec["settings"]["model_path"].endswith("models/qwen/qwen3.5-0.8b")
+    assert spec["settings"]["quantization"] == "compressed-tensors"
 
 
 def test_capacity_points_map_matching_native_sequence_limits():

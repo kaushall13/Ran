@@ -501,10 +501,11 @@ def _report(summary: dict[str, Any], rows: list[dict[str, Any]],
 
 async def run_quality(service_config: str | Path, cases_path: str | Path,
                       label: str, engine_python: str | Path | None = None,
-                      transport: httpx.AsyncBaseTransport | None = None) -> Path:
+                      transport: httpx.AsyncBaseTransport | None = None,
+                      output_root: str | Path | None = None) -> Path:
     """Collect three serial passes and save complete or partial run evidence.
 
-    Flow: Load checked settings and cases → Create unique run → Count prompts → Collect answers → Check cleanup → Save artifacts
+    Flow: Load settings and cases → Select output root → Collect answers → Check cleanup → Save artifacts
     """
     if (not isinstance(label, str) or not label.strip() or len(label) > 128
             or any(ord(char) < 32 or ord(char) == 127 for char in label)):
@@ -520,7 +521,11 @@ async def run_quality(service_config: str | Path, cases_path: str | Path,
     if len(fixture_bytes) > MAX_CASE_FILE_BYTES:
         raise ValueError("case file exceeds one mebibyte")
     run_id = uuid.uuid4().hex
-    run_dir = RESULTS_ROOT / f"quality-{run_id}"
+    selected_root = RESULTS_ROOT if output_root is None else Path(output_root)
+    if not selected_root.is_absolute():
+        selected_root = ROOT / selected_root
+    selected_root.mkdir(parents=True, exist_ok=True)
+    run_dir = selected_root / f"quality-{run_id}"
     run_dir.mkdir(parents=True, exist_ok=False)
     case_snapshot = run_dir / "cases.jsonl"
     case_snapshot.write_bytes(fixture_bytes)
@@ -723,6 +728,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--cases", default="evaluation/cases.jsonl")
     run_parser.add_argument("--label", required=True)
     run_parser.add_argument("--engine-python")
+    run_parser.add_argument("--output-root")
     compare_parser = commands.add_parser("compare", help="compare two saved runs")
     compare_parser.add_argument("--baseline", required=True)
     compare_parser.add_argument("--candidate", required=True)
@@ -730,7 +736,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             run_dir = asyncio.run(run_quality(args.service_config, args.cases,
-                                              args.label, args.engine_python))
+                                              args.label, args.engine_python,
+                                              output_root=args.output_root))
             summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
             print(json.dumps({"run_dir": str(run_dir), "accepted": summary["accepted"],
                               "run_status": json.loads((run_dir / "manifest.json").read_text())[

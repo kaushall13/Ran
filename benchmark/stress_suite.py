@@ -12,6 +12,7 @@ import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -23,7 +24,7 @@ import statistics
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 from urllib.parse import urlsplit
 
@@ -448,6 +449,7 @@ def _engine_python() -> Path:
 async def start_services(
     cfg: dict, attempt_dir: str | Path, service: Any | None = None,
     env: dict[str, str] | None = None,
+    on_started: Callable[[dict], None] | None = None,
 ) -> dict[str, asyncio.subprocess.Process]:
     """Start vLLM and the gateway in separate owned process groups.
 
@@ -468,6 +470,8 @@ async def start_services(
                     start_new_session=True, env=env,
                 )
             processes[name] = process
+            if on_started is not None:
+                on_started(process_group_identity(process, name))
         return processes
     except BaseException:
         await stop_services(processes)
@@ -486,6 +490,94 @@ def _group_exists(pgid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _proc_identity(pid: int) -> dict | None:
+    """Read a Linux process start token and command hash to guard against PID reuse."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        fields = stat[stat.rfind(")") + 2:].split()
+        command = Path(f"/proc/{pid}/cmdline").read_bytes()
+        pgid = os.getpgid(pid)
+        session = os.getsid(pid)
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    if len(fields) <= 19 or not command:
+        return None
+    return {"pid": pid, "pgid": pgid, "session": session, "start_ticks": fields[19],
+            "command_sha256": hashlib.sha256(command).hexdigest()}
+
+
+def process_group_identity(process: asyncio.subprocess.Process, name: str) -> dict:
+    """Capture the launched process-group identity for interruption recovery."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("process group name must be nonempty")
+    identity = _proc_identity(process.pid)
+    if (identity is None or identity["pgid"] != process.pid
+            or identity["session"] != process.pid):
+        raise RuntimeError("launched service process identity is unavailable")
+    return {"name": name, **identity}
+
+
+async def stop_recorded_process_groups(
+    identities: list[dict], *, grace_s: float = 10.0,
+) -> list[dict]:
+    """Recover only process groups whose saved leader identity still matches."""
+    if not isinstance(identities, list) or not _finite(grace_s) or grace_s < 0:
+        raise ValueError("identities must be a list and grace_s must be nonnegative")
+    results = []
+    for saved in identities:
+        if not isinstance(saved, dict):
+            raise ValueError("saved process identity must be a mapping")
+        pid, pgid = saved.get("pid"), saved.get("pgid")
+        start_ticks, command_sha256 = saved.get("start_ticks"), saved.get("command_sha256")
+        if (type(pid) is not int or pid <= 0 or type(pgid) is not int or pgid != pid
+                or type(saved.get("session")) is not int or saved["session"] != pgid
+                or not isinstance(start_ticks, str) or not start_ticks.isdigit()
+                or not isinstance(command_sha256, str) or len(command_sha256) != 64
+                or any(char not in "0123456789abcdef" for char in command_sha256)):
+            raise ValueError("saved process identity is malformed")
+        current = _proc_identity(pid)
+        if current is None:
+            if _group_exists(pgid) and not _group_has_session_member(pgid, saved["session"]):
+                raise RuntimeError(f"cannot verify remaining owned process group {pgid}")
+            if not _group_exists(pgid):
+                results.append({"name": saved.get("name"), "pgid": pgid,
+                                "status": "already_stopped"})
+                continue
+        elif (any(current.get(key) != saved.get(key)
+                  for key in ("pid", "pgid", "session", "start_ticks", "command_sha256"))
+              and not _group_has_session_member(pgid, saved["session"])):
+            raise RuntimeError(f"saved process identity no longer matches process {pid}")
+        with suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGTERM)
+        deadline = asyncio.get_running_loop().time() + grace_s
+        while _group_exists(pgid) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        if _group_exists(pgid):
+            with suppress(ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while _group_exists(pgid) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        if _group_exists(pgid):
+            raise RuntimeError(f"owned process group {pgid} survived recovery cleanup")
+        results.append({"name": saved.get("name"), "pgid": pgid,
+                        "status": "stopped"})
+    return results
+
+
+def _group_has_session_member(pgid: int, session: int) -> bool:
+    """Confirm an orphaned group still contains a member of its isolated session."""
+    for stat_path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            stat = stat_path.read_text(encoding="utf-8")
+            fields = stat[stat.rfind(")") + 2:].split()
+            if len(fields) > 3 and int(fields[2]) == pgid and int(fields[3]) == session:
+                return True
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError, ValueError):
+            continue
+    return False
 
 
 async def stop_services(

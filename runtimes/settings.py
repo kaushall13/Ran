@@ -18,7 +18,7 @@ ENGINE_SETTING_KEYS = {
     "gpu_memory_utilization", "max_model_len", "tensor_parallel_size", "port",
     "max_num_seqs", "max_prompt_tokens", "enforce_eager", "attention_backend",
     "max_num_batched_tokens", "enable_chunked_prefill", "kv_cache_metrics",
-    "kv_cache_metrics_sample",
+    "kv_cache_metrics_sample", "quantization",
 }
 
 
@@ -73,6 +73,10 @@ def check_engine_settings(cfg: dict) -> None:
         raise ValueError("gpu_memory_utilization must be between zero and one")
     if cfg.get("dtype", "bfloat16") not in ("bfloat16", "float16", "auto"):
         raise ValueError("unsupported dtype")
+    if cfg.get("quantization") not in (None, "compressed-tensors"):
+        raise ValueError("unsupported vLLM quantization format")
+    if cfg.get("runtime") == "sglang" and cfg.get("quantization") is not None:
+        raise ValueError("compressed-tensors quantization is supported only by vLLM")
     if "enforce_eager" in cfg and type(cfg["enforce_eager"]) is not bool:
         raise ValueError("enforce_eager must be a boolean")
     if "attention_backend" in cfg and (not isinstance(cfg["attention_backend"], str)
@@ -92,6 +96,7 @@ def build_launch_spec(runtime: str, cfg: dict, interpreter: str | Path | None = 
         raise ValueError("unsupported engine runtime")
     checked = dict(cfg)
     checked.setdefault("runtime", runtime)
+    checked.setdefault("quantization", None)
     if checked["runtime"] != runtime:
         raise ValueError("runtime setting does not match selected engine")
     check_engine_settings(checked)
@@ -107,7 +112,8 @@ def build_launch_spec(runtime: str, cfg: dict, interpreter: str | Path | None = 
     command = module.build_server_command(checked, selected)
     return {"runtime": runtime, "engine_version": version, "interpreter": selected,
             "settings": {key: checked[key] for key in
-                         ("logical_name", "served_model_name", "dtype", "max_model_len",
+                         ("logical_name", "model_path", "served_model_name", "dtype",
+                          "quantization", "max_model_len",
                           "max_num_seqs", "gpu_memory_utilization", "enforce_eager",
                           "max_num_batched_tokens", "enable_chunked_prefill",
                           "kv_cache_metrics", "kv_cache_metrics_sample")

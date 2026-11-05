@@ -64,7 +64,7 @@ def load_model(cfg: dict) -> Any:
     If engine library is absent: Raise RuntimeError
     """
     server_fields = ("max_num_batched_tokens", "enable_chunked_prefill",
-                     "kv_cache_metrics", "kv_cache_metrics_sample")
+                     "kv_cache_metrics", "kv_cache_metrics_sample", "quantization")
     if any(key in cfg for key in server_fields):
         if {"kv_cache_metrics", "kv_cache_metrics_sample"}.intersection(cfg):
             raise ValueError("cache metric settings are supported only by the checked server launcher")
@@ -86,6 +86,8 @@ def load_model(cfg: dict) -> Any:
         max_model_len=cfg.get("max_model_len", 4096),
         tensor_parallel_size=cfg.get("tensor_parallel_size", 1),
     )
+    if cfg.get("quantization") is not None:
+        kwargs["quantization"] = cfg["quantization"]
     if "max_num_batched_tokens" in cfg:
         kwargs["max_num_batched_tokens"] = cfg["max_num_batched_tokens"]
     if "enable_chunked_prefill" in cfg:
@@ -162,6 +164,8 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
                "--gpu-memory-utilization", str(cfg.get("gpu_memory_utilization", 0.85)),
                "--max-model-len", str(cfg.get("max_model_len", 4096)),
                "--tensor-parallel-size", "1", "--max-num-seqs", str(cfg.get("max_num_seqs", 2))]
+    if cfg.get("quantization") is not None:
+        command.extend(("--quantization", cfg["quantization"]))
     if "max_num_batched_tokens" in cfg:
         command.extend(("--max-num-batched-tokens", str(cfg["max_num_batched_tokens"])))
     if "enable_chunked_prefill" in cfg:
