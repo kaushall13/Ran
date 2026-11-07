@@ -1,6 +1,7 @@
 """Check engine settings without importing a device library.
 
 GPU means graphics processing unit.
+CPU means central processing unit.
 Require one GPU. Resolve model paths from the repository root before server startup.
 
 Flow: Engine mapping received → Check model labels and limits → Require one device → Check
@@ -19,7 +20,41 @@ ENGINE_SETTING_KEYS = {
     "max_num_seqs", "max_prompt_tokens", "enforce_eager", "attention_backend",
     "max_num_batched_tokens", "enable_chunked_prefill", "kv_cache_metrics",
     "kv_cache_metrics_sample", "quantization",
+    "speculative_config", "async_scheduling", "enable_prefix_caching",
 }
+
+
+def check_speculative_settings(cfg: dict) -> None:
+    """Check the optional CPU prompt-lookup fields and common controls.
+
+    Flow: Settings supplied → Check backend and boolean controls → Check exact draft mapping →
+    Reject unsupported methods, bounds, or scheduling
+    """
+    fields = {"speculative_config", "async_scheduling", "enable_prefix_caching"}
+    if cfg.get("runtime") == "sglang" and fields.intersection(cfg):
+        raise ValueError("speculative experiment settings are supported only by vLLM")
+    for key in ("async_scheduling", "enable_prefix_caching"):
+        if key in cfg and type(cfg[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    if "speculative_config" not in cfg:
+        return
+    speculative = cfg["speculative_config"]
+    required = {"method", "num_speculative_tokens", "prompt_lookup_min", "prompt_lookup_max"}
+    if not isinstance(speculative, dict) or set(speculative) != required:
+        raise ValueError("speculative_config must contain exactly the checked ngram fields")
+    if speculative["method"] != "ngram":
+        raise ValueError("speculative_config method must be ngram")
+    context = cfg.get("max_model_len", 4096)
+    if type(context) is not int or context <= 0:
+        raise ValueError("invalid engine setting: max_model_len")
+    for key in ("num_speculative_tokens", "prompt_lookup_min", "prompt_lookup_max"):
+        value = speculative[key]
+        if type(value) is not int or not 1 <= value <= context:
+            raise ValueError(f"speculative_config {key} must be a positive integer within the model context")
+    if speculative["prompt_lookup_min"] > speculative["prompt_lookup_max"]:
+        raise ValueError("speculative_config lookup bounds are reversed")
+    if cfg.get("async_scheduling") is True:
+        raise ValueError("CPU ngram speculation does not support asynchronous scheduling")
 
 
 def check_engine_settings(cfg: dict) -> None:
@@ -39,6 +74,7 @@ def check_engine_settings(cfg: dict) -> None:
         value = cfg.get(key, default)
         if type(value) is not int or value <= 0 or (key == "port" and value > 65535):
             raise ValueError(f"invalid engine setting: {key}")
+    check_speculative_settings(cfg)
     if cfg.get("runtime") == "sglang" and {
         "max_num_batched_tokens", "enable_chunked_prefill"
     }.intersection(cfg):
@@ -100,6 +136,8 @@ def build_launch_spec(runtime: str, cfg: dict, interpreter: str | Path | None = 
     if checked["runtime"] != runtime:
         raise ValueError("runtime setting does not match selected engine")
     check_engine_settings(checked)
+    if "speculative_config" in checked:
+        checked["speculative_config"] = dict(checked["speculative_config"])
     selected = str(interpreter or sys.executable)
     probe = subprocess.run(
         [selected, "-I", "-c", "from importlib.metadata import version; import sys; print(version(sys.argv[1]))", runtime],
@@ -116,6 +154,7 @@ def build_launch_spec(runtime: str, cfg: dict, interpreter: str | Path | None = 
                           "quantization", "max_model_len",
                           "max_num_seqs", "gpu_memory_utilization", "enforce_eager",
                           "max_num_batched_tokens", "enable_chunked_prefill",
-                          "kv_cache_metrics", "kv_cache_metrics_sample")
+                          "kv_cache_metrics", "kv_cache_metrics_sample", "speculative_config",
+                          "async_scheduling", "enable_prefix_caching")
                          if key in checked},
             "command": command}

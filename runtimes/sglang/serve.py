@@ -64,6 +64,8 @@ def load_model(cfg: dict) -> Any:
     assigned → Engine created
     If engine library is absent: Raise RuntimeError
     """
+    if {"speculative_config", "async_scheduling", "enable_prefix_caching"}.intersection(cfg):
+        raise ValueError("speculative experiment settings are supported only by vLLM")
     if cfg.get("quantization") is not None:
         raise ValueError("compressed-tensors quantization is supported only by vLLM")
     if {"max_num_batched_tokens", "enable_chunked_prefill"}.intersection(cfg):
@@ -157,6 +159,8 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
     capacity assigned → Eager option added when selected → Argument list returned
     """
     from runtimes.settings import check_engine_settings
+    if {"speculative_config", "async_scheduling", "enable_prefix_caching"}.intersection(cfg):
+        raise ValueError("speculative experiment settings are supported only by vLLM")
     if cfg.get("quantization") is not None:
         raise ValueError("compressed-tensors quantization is supported only by vLLM")
     if {"max_num_batched_tokens", "enable_chunked_prefill"}.intersection(cfg):

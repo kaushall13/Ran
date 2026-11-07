@@ -11,6 +11,7 @@ or server command is built → Output returned
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -64,7 +65,8 @@ def load_model(cfg: dict) -> Any:
     If engine library is absent: Raise RuntimeError
     """
     server_fields = ("max_num_batched_tokens", "enable_chunked_prefill",
-                     "kv_cache_metrics", "kv_cache_metrics_sample", "quantization")
+                     "kv_cache_metrics", "kv_cache_metrics_sample", "quantization",
+                     "speculative_config", "async_scheduling", "enable_prefix_caching")
     if any(key in cfg for key in server_fields):
         if {"kv_cache_metrics", "kv_cache_metrics_sample"}.intersection(cfg):
             raise ValueError("cache metric settings are supported only by the checked server launcher")
@@ -92,6 +94,11 @@ def load_model(cfg: dict) -> Any:
         kwargs["max_num_batched_tokens"] = cfg["max_num_batched_tokens"]
     if "enable_chunked_prefill" in cfg:
         kwargs["enable_chunked_prefill"] = cfg["enable_chunked_prefill"]
+    if "speculative_config" in cfg:
+        kwargs["speculative_config"] = dict(cfg["speculative_config"])
+    for key in ("async_scheduling", "enable_prefix_caching"):
+        if key in cfg:
+            kwargs[key] = cfg[key]
     return LLM(**kwargs)
 
 
@@ -171,6 +178,13 @@ def build_server_command(cfg: dict, interpreter: str = sys.executable) -> list[s
     if "enable_chunked_prefill" in cfg:
         command.append("--enable-chunked-prefill" if cfg["enable_chunked_prefill"]
                        else "--no-enable-chunked-prefill")
+    if "speculative_config" in cfg:
+        command.extend(("--speculative-config", json.dumps(
+            cfg["speculative_config"], separators=(",", ":"), sort_keys=True)))
+    for key in ("async_scheduling", "enable_prefix_caching"):
+        if key in cfg:
+            option = key.replace("_", "-")
+            command.append(f"--{option}" if cfg[key] else f"--no-{option}")
     if cfg.get("kv_cache_metrics") is True:
         command.extend(("--kv-cache-metrics", "--kv-cache-metrics-sample",
                         str(cfg.get("kv_cache_metrics_sample", 0.01))))

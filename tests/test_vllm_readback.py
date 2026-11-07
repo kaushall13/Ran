@@ -1,10 +1,16 @@
 """Check live vLLM scheduler setting readback."""
+import json
 import pytest
 
 from runtimes.vllm.readback import (
     read_vllm_cache_metrics_settings, read_vllm_quantization_settings,
-    read_vllm_scheduler_settings,
+    read_vllm_scheduler_settings, read_vllm_speculative_settings,
 )
+
+NGRAM_CONFIG = {"method": "ngram", "num_speculative_tokens": 2,
+                "prompt_lookup_min": 2, "prompt_lookup_max": 4}
+SPECULATIVE_CONTROLS = ["python", "--max-model-len", "4096",
+                        "--no-async-scheduling", "--no-enable-prefix-caching"]
 
 
 def _process(tmp_path, arguments: list[str]) -> int:
@@ -112,3 +118,88 @@ def test_read_vllm_quantization_settings_rejects_oversized_command_line(tmp_path
                                     "--dtype", "bfloat16"])
     with pytest.raises(ValueError, match="size limit"):
         read_vllm_quantization_settings(process_id, tmp_path, maximum_bytes=64)
+
+
+def test_read_vllm_speculative_settings_returns_baseline_and_candidate(tmp_path):
+    """Read explicit common controls and optional prompt lookup."""
+    baseline_id = _process(tmp_path, SPECULATIVE_CONTROLS)
+    assert read_vllm_speculative_settings(baseline_id, tmp_path) == {
+        "speculative_config": None, "async_scheduling": False,
+        "enable_prefix_caching": False,
+    }
+    candidate_root = tmp_path / "candidate"
+    candidate_root.mkdir()
+    candidate_id = _process(candidate_root, SPECULATIVE_CONTROLS + [
+        "--speculative-config", json.dumps(NGRAM_CONFIG),
+    ])
+    assert read_vllm_speculative_settings(candidate_id, candidate_root) == {
+        "speculative_config": {"method": "ngram", "num_speculative_tokens": 2,
+                               "prompt_lookup_min": 2, "prompt_lookup_max": 4},
+        "async_scheduling": False, "enable_prefix_caching": False,
+    }
+
+
+@pytest.mark.parametrize("flag", ["--speculative-config=", "--speculative_config=", "-sc="])
+def test_read_vllm_speculative_settings_recognizes_native_json_aliases(flag, tmp_path):
+    """Recognize native aliases so speculation cannot appear as an absent field."""
+    process_id = _process(tmp_path, SPECULATIVE_CONTROLS + [flag + json.dumps(NGRAM_CONFIG)])
+    assert read_vllm_speculative_settings(process_id, tmp_path)["speculative_config"] == {
+        "method": "ngram", "num_speculative_tokens": 2,
+        "prompt_lookup_min": 2, "prompt_lookup_max": 4,
+    }
+
+
+def test_read_vllm_speculative_settings_accepts_enabled_controls_without_speculation(tmp_path):
+    """Read positive native toggles when the baseline has no draft mapping."""
+    process_id = _process(tmp_path, ["python", "--async-scheduling", "--enable-prefix-caching"])
+    assert read_vllm_speculative_settings(process_id, tmp_path) == {
+        "speculative_config": None, "async_scheduling": True,
+        "enable_prefix_caching": True,
+    }
+
+
+@pytest.mark.parametrize("arguments", [
+    ["python", "--no-async-scheduling"],
+    SPECULATIVE_CONTROLS + ["--no-async-scheduling"],
+    SPECULATIVE_CONTROLS + ["--async_scheduling"],
+    SPECULATIVE_CONTROLS + ["--enable-prefix-caching"],
+    SPECULATIVE_CONTROLS + ["--no-enable-prefix-caching=false"],
+    SPECULATIVE_CONTROLS + ["--no-enable-prefix-caching", "false"],
+    SPECULATIVE_CONTROLS + ["--speculative-config"],
+    SPECULATIVE_CONTROLS + ["--speculative-config="],
+    SPECULATIVE_CONTROLS + ["--speculative-config", "{"],
+    SPECULATIVE_CONTROLS + ["--speculative-config", "null"],
+    SPECULATIVE_CONTROLS + ["--speculative-config", "[]"],
+    SPECULATIVE_CONTROLS + ["--speculative-config", json.dumps(NGRAM_CONFIG),
+                            "-sc", json.dumps(NGRAM_CONFIG)],
+    SPECULATIVE_CONTROLS + ["--speculative-config.method", "ngram"],
+    SPECULATIVE_CONTROLS + ["--speculative-c", json.dumps(NGRAM_CONFIG)],
+    SPECULATIVE_CONTROLS + ["--speculative_c=" + json.dumps(NGRAM_CONFIG)],
+    SPECULATIVE_CONTROLS + ["--spec-method", "ngram"],
+    SPECULATIVE_CONTROLS + ["--spec-model", "/unapproved/draft"],
+    SPECULATIVE_CONTROLS + ["--spec-tokens", "2"],
+    SPECULATIVE_CONTROLS + ["--config", "engine.yaml"],
+    SPECULATIVE_CONTROLS + ["--config=engine.yaml"],
+    SPECULATIVE_CONTROLS + ["--speculative-config.method", "ngram"],
+    SPECULATIVE_CONTROLS + ["--speculative-config", '{"method":"ngram","method":"ngram"}'],
+    SPECULATIVE_CONTROLS + ["--speculative-config", json.dumps(dict(NGRAM_CONFIG, prompt_lookup_min=True))],
+    SPECULATIVE_CONTROLS + ["--speculative-config", json.dumps(dict(NGRAM_CONFIG, prompt_lookup_min=5))],
+    SPECULATIVE_CONTROLS + ["--speculative-config", json.dumps(dict(NGRAM_CONFIG, num_speculative_tokens=4097))],
+    ["python", "--max-model-len", "3", "--no-async-scheduling", "--no-enable-prefix-caching",
+     "--speculative-config", json.dumps(NGRAM_CONFIG)],
+    ["python", "--async-scheduling", "--no-enable-prefix-caching",
+     "--speculative-config", json.dumps(NGRAM_CONFIG)],
+    SPECULATIVE_CONTROLS + ["--max-model-len", "4096"],
+])
+def test_read_vllm_speculative_settings_rejects_ambiguous_or_invalid_arguments(arguments, tmp_path):
+    """Reject incomplete controls, duplicate settings, invalid JSON, and invalid drafts."""
+    process_id = _process(tmp_path, arguments)
+    with pytest.raises(ValueError):
+        read_vllm_speculative_settings(process_id, tmp_path)
+
+
+def test_read_vllm_speculative_settings_rejects_oversized_command_line(tmp_path):
+    """Reject an owned command line that exceeds the configured bound."""
+    process_id = _process(tmp_path, SPECULATIVE_CONTROLS + ["x" * 128])
+    with pytest.raises(ValueError, match="size limit"):
+        read_vllm_speculative_settings(process_id, tmp_path, maximum_bytes=64)

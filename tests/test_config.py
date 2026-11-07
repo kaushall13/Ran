@@ -5,6 +5,7 @@ Use repository settings without loading a device library.
 Flow: Repository configuration and controlled inputs supplied → Check server limits and
 commands → Check request data copies
 """
+import json
 import pytest
 from types import SimpleNamespace
 
@@ -14,6 +15,9 @@ from inference.request import InferenceRequest
 from runtimes.vllm.serve import build_server_command
 from runtimes.sglang.serve import build_server_command as build_sglang_server_command
 from runtimes.settings import build_launch_spec, check_engine_settings
+
+NGRAM_CONFIG = {"method": "ngram", "num_speculative_tokens": 2,
+                "prompt_lookup_min": 2, "prompt_lookup_max": 4}
 
 
 def test_service_settings_and_engine_command():
@@ -74,6 +78,127 @@ def test_weight_quantization_maps_to_vllm_and_is_rejected_by_sglang(monkeypatch)
     for check in (check_engine_settings, build_sglang_server_command, load_sglang_model):
         with pytest.raises(ValueError, match="only by vLLM"):
             check(dict(candidate, runtime="sglang"))
+
+
+@pytest.mark.parametrize("speculative", [
+    None, True, [], {},
+    dict(NGRAM_CONFIG, method="ngram_gpu"),
+    dict(NGRAM_CONFIG, model="/draft/model"),
+    {key: value for key, value in NGRAM_CONFIG.items() if key != "prompt_lookup_max"},
+    dict(NGRAM_CONFIG, num_speculative_tokens=True),
+    dict(NGRAM_CONFIG, num_speculative_tokens=2.0),
+    dict(NGRAM_CONFIG, num_speculative_tokens=0),
+    dict(NGRAM_CONFIG, num_speculative_tokens=4097),
+    dict(NGRAM_CONFIG, prompt_lookup_min="2"),
+    dict(NGRAM_CONFIG, prompt_lookup_min=5),
+    dict(NGRAM_CONFIG, prompt_lookup_max=False),
+    dict(NGRAM_CONFIG, prompt_lookup_max=4097),
+])
+def test_speculative_settings_reject_unsupported_mappings(speculative):
+    """Reject unsupported prompt-lookup fields and types."""
+    model = dict(load_service_config("configs/service.yaml").model)
+    with pytest.raises(ValueError, match="speculative_config"):
+        check_engine_settings(dict(model, speculative_config=speculative))
+
+
+def test_speculative_settings_require_boolean_controls_and_synchronous_scheduling():
+    """Check exact common-control types and the scheduling restriction."""
+    model = dict(load_service_config("configs/service.yaml").model)
+    for key in ("async_scheduling", "enable_prefix_caching"):
+        for value in (None, 0, 1, "false"):
+            with pytest.raises(ValueError, match=key):
+                check_engine_settings(dict(model, **{key: value}))
+    with pytest.raises(ValueError, match="asynchronous scheduling"):
+        check_engine_settings(dict(model, speculative_config=dict(NGRAM_CONFIG),
+                                   async_scheduling=True))
+    check_engine_settings(dict(model, speculative_config=dict(NGRAM_CONFIG),
+                               async_scheduling=False, enable_prefix_caching=False))
+
+
+def test_vllm_speculative_flags_are_exact_and_optional():
+    """Emit one JSON argument and explicit controls only when supplied."""
+    model = dict(load_service_config("configs/service.yaml").model)
+    legacy = build_server_command(dict(model), "/engine/python")
+    assert not any("speculative-config" in item or "async-scheduling" in item
+                   or "prefix-caching" in item for item in legacy)
+    candidate = dict(model, speculative_config=dict(NGRAM_CONFIG),
+                     async_scheduling=False, enable_prefix_caching=False)
+    command = build_server_command(candidate, "/engine/python")
+    assert command.count("--speculative-config") == 1
+    serialized = command[command.index("--speculative-config") + 1]
+    assert " " not in serialized
+    assert json.loads(serialized) == {"method": "ngram", "num_speculative_tokens": 2,
+                                      "prompt_lookup_min": 2, "prompt_lookup_max": 4}
+    assert command.count("--no-async-scheduling") == 1
+    assert command.count("--no-enable-prefix-caching") == 1
+    enabled = build_server_command(dict(model, async_scheduling=True,
+                                        enable_prefix_caching=True), "/engine/python")
+    assert enabled.count("--async-scheduling") == 1
+    assert enabled.count("--enable-prefix-caching") == 1
+
+
+def test_standalone_vllm_forwards_explicit_speculative_fields(monkeypatch):
+    """Forward checked settings without changing caller-owned mappings."""
+    import sys
+    from types import ModuleType
+    from runtimes.vllm.serve import load_model
+
+    calls = []
+    module = ModuleType("vllm")
+    module.LLM = lambda **kwargs: calls.append(kwargs) or "engine"
+    monkeypatch.setitem(sys.modules, "vllm", module)
+    model = dict(load_service_config("configs/service.yaml").model)
+    assert load_model(model) == "engine"
+    assert not {"speculative_config", "async_scheduling", "enable_prefix_caching"}.intersection(calls[-1])
+    candidate = dict(model, speculative_config=dict(NGRAM_CONFIG),
+                     async_scheduling=False, enable_prefix_caching=False)
+    original_path = candidate["model_path"]
+    assert load_model(candidate) == "engine"
+    assert calls[-1]["speculative_config"] == {
+        "method": "ngram", "num_speculative_tokens": 2,
+        "prompt_lookup_min": 2, "prompt_lookup_max": 4,
+    }
+    assert calls[-1]["async_scheduling"] is False
+    assert calls[-1]["enable_prefix_caching"] is False
+    assert candidate["model_path"] == original_path
+    assert calls[-1]["speculative_config"] is not candidate["speculative_config"]
+    with pytest.raises(ValueError, match="asynchronous scheduling"):
+        load_model(dict(candidate, async_scheduling=True))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("speculative_config", NGRAM_CONFIG),
+    ("async_scheduling", False),
+    ("enable_prefix_caching", False),
+])
+def test_sglang_rejects_every_speculative_experiment_field(field, value):
+    """Reject every vLLM experiment field before SGLang startup."""
+    from runtimes.sglang.serve import load_model
+
+    model = dict(load_service_config("configs/service.sglang.yaml").model, **{field: value})
+    for check in (check_engine_settings, build_sglang_server_command, load_model):
+        with pytest.raises(ValueError, match="only by vLLM"):
+            check(dict(model))
+
+
+def test_launch_spec_records_explicit_speculative_settings(monkeypatch):
+    """Include the requested prompt-lookup mapping and common controls in launch evidence."""
+    import runtimes.settings as settings
+
+    monkeypatch.setattr(settings.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(stdout="0.30.0\n"))
+    model = dict(load_service_config("configs/service.yaml").model,
+                 speculative_config=dict(NGRAM_CONFIG), async_scheduling=False,
+                 enable_prefix_caching=False)
+    launch = build_launch_spec("vllm", model, "/engine/python")
+    assert launch["settings"]["speculative_config"] == {
+        "method": "ngram", "num_speculative_tokens": 2,
+        "prompt_lookup_min": 2, "prompt_lookup_max": 4,
+    }
+    assert launch["settings"]["async_scheduling"] is False
+    assert launch["settings"]["enable_prefix_caching"] is False
+    model["speculative_config"]["num_speculative_tokens"] = 4
+    assert launch["settings"]["speculative_config"]["num_speculative_tokens"] == 2
 
 
 def test_prefill_settings_require_supported_types_and_sequence_capacity():
