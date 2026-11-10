@@ -78,6 +78,8 @@ ENGINE_SOURCE_FILES = (
     "vllm/v1/sample/rejection_sampler.py",
     "vllm/v1/worker/gpu_model_runner.py", "vllm/model_executor/models/qwen3_5.py",
     "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
+    "vllm/v1/attention/backends/gdn_attn.py",
+    "vllm/v1/worker/gpu/model_states/mamba_hybrid.py",
     "vllm/entrypoints/openai/completion/protocol.py",
 )
 COPY_PARAGRAPH = (
@@ -188,9 +190,30 @@ def load_prompt_lookup_config(path: str | Path = RECIPE_PATH) -> dict:
         "cell_timeout_s", "startup_timeout_s", "max_temperature_c", "max_gpu_memory_fraction",
         "engine_controls", "lookup", "service_controls",
     }
-    if (not isinstance(config, dict) or set(config) != required
+    optional = {"engine_version", "engine_python", "token_parity_policy"}
+    if (not isinstance(config, dict) or not required <= set(config)
+            or set(config) - required - optional
             or type(config.get("version")) is not int or config["version"] != 1):
         raise ValueError("recipe fields do not match the Idea 12 schema")
+    config.setdefault("engine_version", "0.30.0")
+    config.setdefault("engine_python", ".venv/bin/python")
+    config.setdefault("token_parity_policy", "strict")
+    if config["token_parity_policy"] not in ("strict", "exploratory_measure_only"):
+        raise ValueError("token_parity_policy must be strict or exploratory_measure_only")
+    if (not isinstance(config["engine_version"], str)
+            or config["engine_version"] not in ("0.30.0", "0.32.0")):
+        raise ValueError("Idea 12 requires a checked vLLM engine version")
+    engine_python = config["engine_python"]
+    engine_relative = Path(engine_python) if isinstance(engine_python, str) else Path()
+    if (not isinstance(engine_python, str) or engine_relative.is_absolute()
+            or len(engine_relative.parts) != 3 or not engine_relative.parts[0].startswith(".venv")
+            or engine_relative.parts[1] != "bin" or engine_relative.parts[2] != "python"
+            or ".." in engine_relative.parts):
+        raise ValueError("engine_python must name a repository engine environment")
+    selected_engine_python = ROOT / engine_relative
+    if not selected_engine_python.is_file() or not os.access(selected_engine_python, os.X_OK):
+        raise ValueError("engine_python must name an executable interpreter")
+    config["engine_python"] = str(selected_engine_python.absolute())
     fixed = {
         "seed": 42, "prompt_tokens": 1024, "output_tokens": 256,
         "screen_lengths": [1, 2, 4], "screen_cases_per_workload": 8,
@@ -284,14 +307,14 @@ def _study_config(folder: Path) -> dict:
     return load_prompt_lookup_config(folder / study["recipe"])
 
 
-def _source_hashes() -> dict:
-    """Hash repository and pinned-engine files used by the study.
+def _source_hashes(engine_python: str | Path = ENGINE_PYTHON) -> dict:
+    """Hash repository and selected-engine files used by the study.
 
     Flow: Select fixed implementation files → Hash repository and installed files → Return path digests
     If a source is absent: Raise FileNotFoundError
     """
     package_root = Path(subprocess.run(
-        [str(ENGINE_PYTHON), "-I", "-c",
+        [str(engine_python), "-I", "-c",
          "import importlib.util,pathlib; "
          "print(pathlib.Path(importlib.util.find_spec('vllm').origin).resolve().parent)"],
         cwd=ROOT, capture_output=True, text=True, timeout=15, check=True,
@@ -442,6 +465,7 @@ def _service_files(folder: Path, config: dict, candidate: int | None) -> tuple[P
     if runtime.get("runtime") != "vllm" or runtime.get("dtype") != "bfloat16":
         raise ValueError("Idea 12 requires vLLM with the original BF16 checkpoint")
     runtime.update(config["engine_controls"])
+    runtime["engine_version"] = config["engine_version"]
     runtime["port"] = config["engine_port"]
     runtime.pop("quantization", None)
     if candidate is not None:
@@ -463,7 +487,7 @@ def _service_files(folder: Path, config: dict, candidate: int | None) -> tuple[P
     base.setdefault("telemetry", {})["path"] = str(folder / "service.jsonl")
     service_path.write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
     service = load_service_config(service_path)
-    launch = build_launch_spec("vllm", dict(service.model), ENGINE_PYTHON)
+    launch = build_launch_spec("vllm", dict(service.model), config["engine_python"])
     _atomic_json(folder / "launch.json", launch)
     return service_path, launch
 
@@ -517,10 +541,21 @@ def initialize_study(recipe_path: str | Path = RECIPE_PATH, study_id: str | None
     study = {
         "schema_version": 1, "study_id": identity, "status": "initialized",
         "created_utc": _utc_now(), "recipe": str(recipe_copy.relative_to(folder)),
-        "recipe_hash": _file_hash(recipe_copy), "source_hashes": _source_hashes(),
+        "recipe_hash": _file_hash(recipe_copy),
+        "scope_decision": {
+            "token_parity_policy": config["token_parity_policy"],
+            "decision_utc": _utc_now(),
+            "interpretation": (
+                "Exact token agreement is required before measurement."
+                if config["token_parity_policy"] == "strict" else
+                "Exploratory engine characterization may proceed with token divergence disclosed; "
+                "results do not establish equivalent outputs or a speedup for equivalent work."
+            ),
+        },
+        "source_hashes": _source_hashes(config["engine_python"]),
         "model_path": str(MODEL_PATH), "model_hashes": model_hashes,
         "model_revision": capture_model_revision(MODEL_PATH),
-        "environment": capture_environment(str(ENGINE_PYTHON)),
+        "environment": capture_environment(config["engine_python"]),
         "tokenizer": {"class": type(tokenizer).__name__,
                       "name_or_path": getattr(tokenizer, "name_or_path", None),
                       "sha256": _file_hash(MODEL_PATH / "tokenizer.json")},
@@ -571,7 +606,12 @@ def check_study_inputs(study_dir: str | Path) -> dict:
             or not _inside(recipe, folder.resolve()) or not recipe.is_file()
             or _file_hash(recipe) != study.get("recipe_hash")):
         raise ValueError("frozen recipe is missing or changed")
-    if _source_hashes() != study.get("source_hashes"):
+    config = load_prompt_lookup_config(recipe)
+    engine_environment = study.get("environment", {}).get("engine_environment", {})
+    if (engine_environment.get("python_executable") != config["engine_python"]
+            or engine_environment.get("packages", {}).get("vllm") != config["engine_version"]):
+        raise ValueError("recorded engine environment does not match the frozen recipe")
+    if _source_hashes(config["engine_python"]) != study.get("source_hashes"):
         raise ValueError("repository or installed engine source changed after study setup")
     if study.get("source_config_hashes") != {
             "service": _file_hash(_resolve("configs/service.yaml")),
@@ -924,6 +964,21 @@ def _passed_candidates(study: dict) -> list[str]:
             if statuses.get(label) == "passed"]
 
 
+def _eligible_candidates(study: dict) -> list[str]:
+    """Return candidates allowed by the frozen parity policy.
+
+    Flow: Candidate support and scope decision supplied → Apply strict or exploratory gate → Return candidates
+    If exploratory mode is selected: Include only candidates whose sole support failure is token parity
+    """
+    eligible = set(_passed_candidates(study))
+    scope = study.get("scope_decision", {})
+    if scope.get("token_parity_policy") == "exploratory_measure_only":
+        statuses = study.get("candidate_support", {})
+        eligible.update(label for label in ("ngram-k1", "ngram-k2", "ngram-k4")
+                        if statuses.get(label) == "token_parity_unverified")
+    return [label for label in ("ngram-k1", "ngram-k2", "ngram-k4") if label in eligible]
+
+
 def _screening_selection(scores: dict, supported_candidates: list[str],
                          screening_complete: bool, rejection_coverage: dict) -> dict:
     """Select only candidates with passing support and observed rejection.
@@ -985,6 +1040,47 @@ async def _host_gate(config: dict) -> dict:
     return host
 
 
+async def _wait_for_pair_temperature(attempt: Path, expected: float,
+                                     config: dict, record: dict) -> dict:
+    """Wait for a stable GPU reading inside the frozen paired-start band."""
+    samples_path = attempt / "pair-temperature-samples.jsonl"
+    started = time.monotonic()
+    deadline = started + config["startup_timeout_s"]
+    stable_since = None
+    sample_count = 0
+    with samples_path.open("a", encoding="utf-8") as stream:
+        while True:
+            host = await _host_gate(config)
+            now = time.monotonic()
+            gpu = host["gpu"]
+            stream.write(json.dumps({"time_utc": _utc_now(), "time_monotonic_s": now,
+                                     "expected_temp_c": expected, "gpu": gpu},
+                                    allow_nan=False) + "\n")
+            stream.flush()
+            sample_count += 1
+            if abs(gpu["temp_c"] - expected) <= 3.0:
+                stable_since = now if stable_since is None else stable_since
+                if now - stable_since >= 5.0:
+                    record["pair_temperature_wait"] = {
+                        "status": "passed", "expected_temp_c": expected,
+                        "actual_temp_c": gpu["temp_c"], "sample_count": sample_count,
+                        "stable_s": now - stable_since,
+                    }
+                    _log_attempt(attempt, record)
+                    return host
+            else:
+                stable_since = None
+            if time.monotonic() >= deadline:
+                record["pair_temperature_wait"] = {
+                    "status": "timed_out", "expected_temp_c": expected,
+                    "sample_count": sample_count,
+                    "timeout_s": config["startup_timeout_s"],
+                }
+                _log_attempt(attempt, record)
+                raise RuntimeError("GPU did not hold within the three-degree paired-start band")
+            await asyncio.sleep(1.0)
+
+
 async def _start_owned(study_dir: Path, attempt: Path, service_path: Path, config: dict,
                        expected_pair_temperature: float | None = None,
                        *, record: dict | None = None) -> tuple[dict, object]:
@@ -996,10 +1092,12 @@ async def _start_owned(study_dir: Path, attempt: Path, service_path: Path, confi
     stress = load_stress_config("configs/stress_benchmark.yaml")
     stress.update(service_config=str(service_path), output_dir=str(attempt))
     stress = load_stress_config(stress)
-    host = await _host_gate(config)
-    if expected_pair_temperature is not None and abs(
-            host["gpu"]["temp_c"] - expected_pair_temperature) > 3.0:
-        raise RuntimeError("paired legs did not start within three degrees Celsius")
+    host = (await _wait_for_pair_temperature(attempt, expected_pair_temperature,
+                                             config, record)
+            if expected_pair_temperature is not None else await _host_gate(config))
+    if (expected_pair_temperature is not None
+            and abs(host["gpu"]["temp_c"] - expected_pair_temperature) > 3.0):
+        raise RuntimeError("GPU temperature left the three-degree paired-start band before launch")
     gate = await asyncio.to_thread(preflight, stress)
     gate["host_before"] = host
     _atomic_json(attempt / "preflight.json", gate)
@@ -1017,7 +1115,8 @@ async def _start_owned(study_dir: Path, attempt: Path, service_path: Path, confi
         _log_attempt(attempt, record)
 
     processes = await start_services(stress, attempt / "process-logs", service=service,
-                                     env=env, on_started=saved)
+                                     env=env, on_started=saved,
+                                     engine_python=config["engine_python"])
     record["service_started_utc"] = _utc_now()
     _log_attempt(attempt, record)
     return processes, service
@@ -1188,7 +1287,9 @@ async def _support_trial(folder: Path, label: str, attempt: Path, record: dict,
         evidence["startup_to_ready_s"] = time.monotonic() - launch_at
         control = _bounded_get(f"http://127.0.0.1:{service.model['port']}/_control/info")
         engine_pid = control.get("process_id")
-        if type(engine_pid) is not int or engine_pid <= 0 or control.get("instance_id") != instance_id:
+        if (type(engine_pid) is not int or engine_pid <= 0
+                or control.get("instance_id") != instance_id
+                or control.get("engine_version") != config["engine_version"]):
             raise RuntimeError("ready engine identity or process identifier is invalid")
         evidence["engine_instance_id"] = instance_id
         evidence["readback"] = _verify_readback(service, engine_pid, condition)
@@ -1371,6 +1472,11 @@ def collect_support(study_dir: str | Path) -> dict:
                 "attempts": {name: item["status"] for name, item in results.items()}}
 
 
+def _runner_case(case: dict) -> dict:
+    """Keep frozen tokenizer evidence out of the benchmark's explicit-case schema."""
+    return {name: case[name] for name in ("case_id", "prompt", "max_tokens", "priority")}
+
+
 async def _warm_cell(service_path: Path, cases: list[dict], concurrency: int,
                      attempt: Path, cell: str, timeout_s: float) -> list[dict]:
     """Warm one workload through two disjoint concurrency waves.
@@ -1388,7 +1494,7 @@ async def _warm_cell(service_path: Path, cases: list[dict], concurrency: int,
         "duration_s": 60.0, "max_requests": len(selected), "request_timeout_s": timeout_s,
         "warmup_requests": 0, "sample_interval_s": 0.5, "seed": 42,
         "output_dir": str(attempt / "warmup-runs" / cell),
-        "workload": {"cases": selected},
+        "workload": {"cases": [_runner_case(case) for case in selected]},
     })
     client = BenchmarkClient(cfg, f"idea12-warm-{cell}-{uuid.uuid4().hex[:8]}")
     rows = []
@@ -1421,7 +1527,7 @@ def _run_config(service_path: Path, output: Path, cases: list[dict], concurrency
         "thresholds": {"max_error_fraction": 1.0, "min_error_samples": 1,
                        "max_gpu_memory_fraction": config["max_gpu_memory_fraction"],
                        "max_gpu_temperature_c": config["max_temperature_c"]},
-        "workload": {"cases": cases},
+        "workload": {"cases": [_runner_case(case) for case in cases]},
     })
 
 
@@ -1550,7 +1656,8 @@ async def _run_cells(folder: Path, label: str, attempt: Path, record: dict,
         evidence["pair_start_temp_c"] = preflight_evidence["host_before"]["gpu"]["temp_c"]
         control = _bounded_get(f"http://127.0.0.1:{service.model['port']}/_control/info")
         engine_pid = control.get("process_id")
-        if type(engine_pid) is not int or control.get("instance_id") != instance_id:
+        if (type(engine_pid) is not int or control.get("instance_id") != instance_id
+                or control.get("engine_version") != config["engine_version"]):
             raise RuntimeError("ready engine identity is invalid")
         evidence["engine_instance_id"] = instance_id
         evidence["readback"] = _verify_readback(service, engine_pid, condition)
@@ -1643,9 +1750,9 @@ def screen_lengths(study_dir: str | Path) -> dict:
     config = _study_config(folder)
     with _study_lock(folder):
         study = _read_json(folder / "study.json")
-        supported_candidates = _passed_candidates(study)
+        supported_candidates = _eligible_candidates(study)
         if study["candidate_support"].get("baseline") != "passed" or not supported_candidates:
-            raise RuntimeError("baseline and at least one candidate must pass support before screening")
+            raise RuntimeError("baseline and at least one policy-eligible candidate must pass support before screening")
         study["recovery"] = _recover_interrupted(folder, study)
         screening = []
         screened_conditions = ["baseline", *supported_candidates]
@@ -1697,6 +1804,15 @@ def screen_lengths(study_dir: str | Path) -> dict:
             item["status"] == "completed" for item in screening)
         selection = _screening_selection(scores, supported_candidates,
                                          screening_complete, rejection_coverage)
+        exploratory = study.get("scope_decision", {}).get("token_parity_policy") == "exploratory_measure_only"
+        selection["token_equivalence"] = (
+            "unverified; screening is exploratory only" if exploratory else "support-gated"
+        )
+        if exploratory:
+            selection["reason"] = (
+                "exploratory ranking by matched-work copy latency; output token equivalence is unverified"
+                if selection.get("condition") else selection.get("reason")
+            )
         selected = selection["condition"]
         study = _read_json(folder / "study.json")
         study["screening"] = screening
@@ -1705,7 +1821,8 @@ def screen_lengths(study_dir: str | Path) -> dict:
         study["rejection_coverage"] = rejection_coverage
         study["selected_candidate"] = selected
         study["screening_selection"] = selection
-        study["status"] = ("screened" if screening_complete and selected is not None
+        study["status"] = (("exploratory-screened" if exploratory else "screened")
+                            if screening_complete and selected is not None
                             else "screening-unverified" if screening_complete
                             else "screening-incomplete")
         _atomic_json(folder / "study.json", study)
@@ -1742,11 +1859,19 @@ def collect_performance(study_dir: str | Path) -> dict:
     config = _study_config(folder)
     with _study_lock(folder):
         study = _read_json(folder / "study.json")
-        if not study.get("selected_candidate") or study.get("status") not in ("screened", "performance-incomplete"):
+        exploratory = study.get("scope_decision", {}).get("token_parity_policy") == "exploratory_measure_only"
+        allowed_statuses = {"screened", "performance-incomplete"}
+        if exploratory:
+            allowed_statuses.update({"exploratory-screened", "exploratory-performance-incomplete"})
+        if not study.get("selected_candidate") or study.get("status") not in allowed_statuses:
             raise RuntimeError("support and screening must finish before performance collection")
         selected_support = study["candidate_support"].get(study["selected_candidate"])
-        if study["candidate_support"].get("baseline") != "passed" or selected_support != "passed":
-            raise RuntimeError("baseline and selected candidate support must pass before performance collection")
+        allowed_selected_support = {"passed"}
+        if exploratory:
+            allowed_selected_support.add("token_parity_unverified")
+        if (study["candidate_support"].get("baseline") != "passed"
+                or selected_support not in allowed_selected_support):
+            raise RuntimeError("baseline and selected candidate must pass the frozen support policy")
         study["recovery"] = _recover_interrupted(folder, study)
         _atomic_json(folder / "study.json", study)
         cells = [("copy-sequential", "copy", 1, 16),
@@ -1767,7 +1892,8 @@ def collect_performance(study_dir: str | Path) -> dict:
             _log_attempt(attempt, record)
             leg["attempts"].append(str(attempt.relative_to(folder)))
             leg["status"] = "running"
-            study["status"] = "performance-incomplete"
+            study["status"] = ("exploratory-performance-incomplete" if exploratory
+                                else "performance-incomplete")
             _atomic_json(folder / "study.json", study)
             evidence = asyncio.run(_run_cells(folder, label, attempt, record, config,
                                               cells, expected_temp))
@@ -1786,11 +1912,13 @@ def collect_performance(study_dir: str | Path) -> dict:
             if evidence["status"] != "completed":
                 break
         study = _read_json(folder / "study.json")
-        study["status"] = ("performance-complete" if all(
+        study["status"] = (("exploratory-performance-complete" if exploratory else "performance-complete") if all(
             leg["status"] == "completed" for leg in study["performance_legs"])
-            else "performance-incomplete")
+            else ("exploratory-performance-incomplete" if exploratory else "performance-incomplete"))
         _atomic_json(folder / "study.json", study)
-        return {"study": str(folder), "status": study["status"], "legs": result}
+        return {"study": str(folder), "status": study["status"], "legs": result,
+                "token_equivalence": "unverified; exploratory measurements only" if exploratory
+                else "support-gated"}
 
 
 def _cell_data(folder: Path, attempt: dict, name: str) -> tuple[dict, list[dict], list[dict]]:
@@ -1950,6 +2078,7 @@ def compare_study(study_dir: str | Path) -> dict:
     folder = _resolve(study_dir)
     frozen = _check_source_vectors(folder)
     study = frozen["study"]
+    exploratory = study.get("scope_decision", {}).get("token_parity_policy") == "exploratory_measure_only"
     legs = study.get("performance_legs", [])
     expected_ids = [f"leg-{index:02d}-{condition}"
                     for index, condition in enumerate(CONDITION_ORDER, 1)]
@@ -1961,6 +2090,10 @@ def compare_study(study_dir: str | Path) -> dict:
                   "prefix_caching": "disabled in both conditions",
                   "checkpoint": "original BF16 Qwen3.5-0.8B",
                   "quality_scores": "not measured; generated token work is checked",
+              "token_equivalence": ("unverified; exploratory systems characterization only"
+                                    if exploratory else "support-gated"),
+              "speedup_claim": ("not valid for equivalent-output work"
+                                if exploratory else "only interpret with matched generated work"),
               }, "missing_legs": [identity for identity in expected_ids if identity not in complete],
               "pairs": [], "errors": []}
     if not result["missing_legs"]:
@@ -2041,7 +2174,8 @@ def compare_study(study_dir: str | Path) -> dict:
             result["status"] = "invalid-evidence"
     study["comparison"] = "comparison.json"
     if result["status"] == "completed":
-        study["status"] = "performance-complete"
+        study["status"] = ("exploratory-performance-complete" if exploratory
+                            else "performance-complete")
     elif result["status"] == "invalid-evidence":
         study["status"] = "invalid-evidence"
     _atomic_json(folder / "study.json", study)
@@ -2081,14 +2215,20 @@ def capture_diagnostic(study_dir: str | Path, nsys: str | None = None) -> dict:
         nsys_version = (version.stdout or version.stderr).strip()[:512]
     except (OSError, subprocess.SubprocessError, FileNotFoundError) as error:
         record = {"status": "unavailable", "reason": f"{type(error).__name__}: {error}"[:512],
-                  "component_timing": None, "created_utc": _utc_now()}
+                  "component_timing": None, "created_utc": _utc_now(),
+                  "token_equivalence": ("unverified; exploratory systems characterization only"
+                                        if study.get("scope_decision", {}).get("token_parity_policy")
+                                        == "exploratory_measure_only" else "support-gated")}
         _atomic_json(folder / "diagnostics" / "summary.json", record)
         study["diagnostics"] = "diagnostics/summary.json"
         _atomic_json(folder / "study.json", study)
         return record
-    if any(study["candidate_support"].get(name) != "passed"
-           for name in ("baseline", study.get("selected_candidate"))):
-        raise RuntimeError("baseline and selected candidate support must pass before profiling")
+    exploratory = study.get("scope_decision", {}).get("token_parity_policy") == "exploratory_measure_only"
+    selected_support = study["candidate_support"].get(study.get("selected_candidate"))
+    allowed_support = {"passed", "token_parity_unverified"} if exploratory else {"passed"}
+    if (study["candidate_support"].get("baseline") != "passed"
+            or selected_support not in allowed_support):
+        raise RuntimeError("baseline and selected candidate must pass the frozen support policy before profiling")
     with _study_lock(folder):
         study = _read_json(folder / "study.json")
         study["recovery"] = _recover_interrupted(folder, study)
@@ -2097,7 +2237,7 @@ def capture_diagnostic(study_dir: str | Path, nsys: str | None = None) -> dict:
                 attempt, record = _new_attempt(folder / "diagnostics", "profile", f"{label}-{workload}")
                 record.update(workload=workload, nsys=nsys_path, nsys_version=nsys_version)
                 _log_attempt(attempt, record)
-                worker = [str(ENGINE_PYTHON), "-m", "experiments.prompt_lookup", "_profile_worker",
+                worker = [config["engine_python"], "-m", "experiments.prompt_lookup", "_profile_worker",
                           "--study-dir", str(folder), "--attempt", str(attempt),
                           "--condition", label, "--workload", workload]
                 trace_base = attempt / "idea12-request"
@@ -2146,7 +2286,9 @@ def capture_diagnostic(study_dir: str | Path, nsys: str | None = None) -> dict:
                 attempts.append({"attempt": str(attempt.relative_to(folder)), **evidence})
         result = {"status": "completed" if all(item["status"] == "completed" for item in attempts)
                   else "partial-or-unavailable", "nsys_version": nsys_version,
-                  "captures": attempts, "created_utc": _utc_now()}
+                  "captures": attempts, "created_utc": _utc_now(),
+                  "token_equivalence": ("unverified; exploratory systems characterization only"
+                                        if exploratory else "support-gated")}
         _atomic_json(folder / "diagnostics" / "summary.json", result)
         study = _read_json(folder / "study.json")
         study["diagnostics"] = "diagnostics/summary.json"
@@ -2192,7 +2334,7 @@ async def _profile_worker(study_dir: Path, attempt: Path, label: str, workload: 
             "max_requests": 1, "request_timeout_s": config["request_timeout_s"],
             "warmup_requests": 0, "sample_interval_s": 0.5, "seed": 42,
             "output_dir": str(attempt / "profile-request"),
-            "workload": {"cases": [case]},
+            "workload": {"cases": [_runner_case(case)]},
         })
         client = BenchmarkClient(cfg, f"idea12-profile-{uuid.uuid4().hex[:8]}")
         try:
@@ -2295,23 +2437,29 @@ def _markdown_report(folder: Path, study: dict, validation: dict,
     statuses = study.get("candidate_support", {})
     screening = study.get("screening_selection", {})
     selected = study.get("selected_candidate")
-    selected_supported = (statuses.get("baseline") == "passed"
-                          and selected is not None and statuses.get(selected) == "passed")
+    exploratory = study.get("scope_decision", {}).get("token_parity_policy") == "exploratory_measure_only"
+    selected_status = statuses.get(selected) if selected is not None else None
+    selected_supported = (statuses.get("baseline") == "passed" and selected is not None
+                          and (selected_status == "passed" or
+                               (exploratory and selected_status == "token_parity_unverified")))
     if comparison and comparison.get("status") == "completed":
-        live_status = "performance comparison complete"
-    elif selected_supported and study.get("status") == "performance-incomplete":
-        live_status = "performance incomplete"
-    elif selected_supported and study.get("status") == "screened":
-        live_status = "performance pending"
+        live_status = ("exploratory performance comparison complete; output equivalence unverified"
+                       if exploratory else "performance comparison complete")
+    elif selected_supported and study.get("status") in (
+            "performance-incomplete", "exploratory-performance-incomplete"):
+        live_status = "exploratory performance incomplete" if exploratory else "performance incomplete"
+    elif selected_supported and study.get("status") in ("screened", "exploratory-screened"):
+        live_status = "exploratory performance pending" if exploratory else "performance pending"
     elif study.get("status") in ("screening-incomplete", "screening-unverified"):
         live_status = "screening incomplete or unverified"
     elif any(value not in ("passed", "pending") for value in statuses.values()):
         live_status = "support partial; failed candidates excluded"
     elif not all(value == "passed" for value in statuses.values()):
         live_status = "support pending"
-    elif study.get("status") in ("screened", "performance-incomplete"):
+    elif study.get("status") in ("screened", "performance-incomplete",
+                                   "exploratory-screened", "exploratory-performance-incomplete"):
         live_status = "performance incomplete"
-    elif study.get("status") == "performance-complete":
+    elif study.get("status") in ("performance-complete", "exploratory-performance-complete"):
         live_status = "comparison unavailable"
     else:
         live_status = "screening pending"
@@ -2328,12 +2476,17 @@ def _markdown_report(folder: Path, study: dict, validation: dict,
         "Quality scores were not measured. Generated token counts show work differences only.",
         "",
         "## Fixed comparison scope", "",
-        "The study uses the original BF16 Qwen3.5-0.8B checkpoint and vLLM 0.30.0.",
+        f"The study uses the original BF16 Qwen3.5-0.8B checkpoint and vLLM "
+        f"{study.get('environment', {}).get('engine_environment', {}).get('packages', {}).get('vllm', 'unknown')}.",
         "Both conditions use synchronous scheduling and disabled prefix caching.",
         "The candidate uses CPU n-gram prompt lookup with a screened draft length.",
         "Software thermal slowdown and a software power cap are allowed with disclosure.",
         "Hardware thermal slowdown, GPU temperature above 80°C, memory at or above 92%,",
         "offline power, unknown thermal status, and incomplete cleanup block a leg.",
+        ("\n\n**Exploratory scope:** exact token agreement was unverified. Screening, latency, throughput, "
+         "and profiling results characterize engine behavior only; they do not establish equivalent "
+         "outputs or a speedup for equivalent work."
+         if exploratory else ""),
         "",
         "## Support and token agreement", "",
         "| Condition | Status | Draft tokens | Accepted tokens | Rejected draft tokens | Token differences | Idle | Cleanup |",
@@ -2392,7 +2545,7 @@ def _markdown_report(folder: Path, study: dict, validation: dict,
     else:
         lines.append("Screening has not produced saved scores.\n")
     lines.append(f"Selection reason: {screening.get('reason', 'not selected')}.")
-    lines.append("Only candidates with passing support and observed rejection enter selection.")
+    lines.append("Only candidates allowed by the frozen parity policy and with observed rejection enter selection.")
     lines.extend(["", "## Paired performance", ""])
     if comparison and comparison.get("pairs"):
         lines.extend(["Candidate-minus-baseline changes use the same direction when B ran first.",
@@ -2578,7 +2731,7 @@ def main(argv: list[str] | None = None) -> int:
             result = screen_lengths(args.study_dir)
         elif args.stage == "collect":
             result = collect_performance(args.study_dir)
-            if result.get("status") == "performance-complete":
+            if result.get("status") in ("performance-complete", "exploratory-performance-complete"):
                 result["comparison"] = compare_study(args.study_dir)
         elif args.stage == "profile":
             result = capture_diagnostic(args.study_dir, args.nsys)
@@ -2593,13 +2746,18 @@ def main(argv: list[str] | None = None) -> int:
             result = asyncio.run(_profile_worker(folder, attempt, args.condition,
                                                  args.workload, _study_config(folder)))
         print(json.dumps(result, indent=2, allow_nan=False))
-        if args.stage == "support" and any(
-                status != "passed" for status in result.get("attempts", {}).values()):
-            return 2
+        if args.stage == "support":
+            support_study = _read_json(_resolve(args.study_dir) / "study.json")
+            exploratory = support_study.get("scope_decision", {}).get(
+                "token_parity_policy") == "exploratory_measure_only"
+            acceptable = {"passed", "token_parity_unverified"} if exploratory else {"passed"}
+            if any(status not in acceptable for status in result.get("attempts", {}).values()):
+                return 2
         if args.stage == "screen" and _read_json(_resolve(args.study_dir) / "study.json").get(
-                "status") != "screened":
+                "status") not in ("screened", "exploratory-screened"):
             return 2
-        if args.stage == "collect" and result.get("status") != "performance-complete":
+        if args.stage == "collect" and result.get("status") not in (
+                "performance-complete", "exploratory-performance-complete"):
             return 2
         return 0 if result.get("status") not in ("failed", "environment_blocked",
                                                   "support_unverified", "unsupported",
